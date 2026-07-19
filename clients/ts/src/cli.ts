@@ -1,0 +1,310 @@
+import { Command } from 'commander'
+import { clr, kv, table, summary, success, warn, fatal, printOutput, outputOption } from '@baseworks/cli/display'
+import { fmtDate } from '@baseworks/cli/fmt'
+import type { ColDef } from '@baseworks/cli/display'
+import type { ApiClient } from '@baseworks/cli/client'
+
+/**
+ * The `billing` command group for billing-service. Billing is a multi-noun domain
+ * (metrics, plans, … later subscriptions/usage/close), so it lives under one
+ * namespace rather than crowding the top level:
+ *
+ *   program.addCommand(buildBillingCommand({ http, cliName: 'dtab' }))
+ *   → dtab billing metrics | plans …
+ *
+ * `http` carries the identity token and must send the active org (X-Org-Id).
+ */
+export interface BillingCliDeps {
+  http: ApiClient
+  cliName?: string
+}
+
+const die = (e: unknown): never => fatal(e instanceof Error ? e.message : String(e))
+
+function fmtMoney(cents: number, currency: string): string {
+  return `${(cents / 100).toFixed(2)} ${currency}`
+}
+function toCents(amount: string, flag: string): number {
+  const n = Number(amount)
+  if (!Number.isFinite(n) || n < 0) fatal(`${flag} must be a non-negative number, got '${amount}'`)
+  const cents = Math.round(n * 100)
+  if (Math.abs(cents - n * 100) > 1e-6) fatal(`${flag} has sub-cent precision: '${amount}'`)
+  return cents
+}
+/** `"<metricCode>:<unitPrice>"` → a charge. */
+function parseCharge(spec: string): { metricCode: string; unitAmountCents: number } {
+  const i = spec.lastIndexOf(':')
+  if (i < 0) fatal(`--charge expects "metricCode:unitPrice", got '${spec}'`)
+  const metricCode = spec.slice(0, i).trim()
+  if (!metricCode) fatal(`--charge metric code is empty in '${spec}'`)
+  return { metricCode, unitAmountCents: toCents(spec.slice(i + 1).trim(), '--charge unitPrice') }
+}
+
+type MetricRow = { id: string; shortId: string; code: string; name: string; aggregation: string; unit: string | null }
+type PlanRow = { id: string; shortId: string; code: string; name: string; currency: string; baseAmountCents: number; charges: Array<{ metricCode: string; unitAmountCents: number }> }
+
+// ── metrics ─────────────────────────────────────────────────────────────────
+function metricsCommand(http: ApiClient, cli: string): Command {
+  const list = async (opts: { output: string }) => {
+    const res = await http.get<{ metrics: MetricRow[] }>('/v1/metrics').catch(die)
+    printOutput(res.metrics, opts.output, (wide) => {
+      table(res.metrics, [
+        { key: 'shortId', label: 'ID' },
+        { key: 'code', label: 'CODE' },
+        { key: 'name', label: 'NAME' },
+        { key: 'aggregation', label: 'AGG' },
+        { key: 'unit', label: 'UNIT', fmt: (v) => (v as string) ?? '' },
+        { key: 'id', label: 'FULL ID', wide: true },
+      ] as ColDef<MetricRow>[], { wide, emptyHint: `No metrics yet.  Run: ${cli} billing metrics create --code <c> --name <n> --agg sum` })
+      summary(`${res.metrics.length} metric${res.metrics.length !== 1 ? 's' : ''}`)
+    }, 'id')
+  }
+  const cmd = new Command('metrics').alias('metric').description('Billable metrics').option(...outputOption()).action(list)
+  cmd.addCommand(new Command('ls').option(...outputOption()).description('List metrics')
+    .action(function (this: Command) { const s = this.opts() as { output?: string }; const p = (this.parent?.opts() ?? {}) as { output?: string }; return list({ output: s.output && s.output !== 'table' ? s.output : p.output ?? 'table' }) }))
+  cmd.addCommand(new Command('create').description('Define a billable metric')
+    .requiredOption('--code <code>', 'Unique code (referenced by charges + usage)')
+    .requiredOption('--name <name>', 'Display name')
+    .requiredOption('--agg <aggregation>', 'count | sum | max')
+    .option('--unit <unit>', 'Display unit, e.g. requests')
+    .action(async (o: { code: string; name: string; agg: string; unit?: string }) => {
+      const res = await http.post<{ metric: MetricRow }>('/v1/metrics', { code: o.code, name: o.name, aggregation: o.agg, ...(o.unit ? { unit: o.unit } : {}) }).catch(die)
+      success(`Metric created: ${res.metric.code}`); kv([['id', res.metric.shortId], ['code', res.metric.code], ['agg', res.metric.aggregation]])
+    }))
+  cmd.addCommand(new Command('get').argument('<ref>').description('Show a metric').option(...outputOption())
+    .action(async (ref: string, o: { output: string }) => {
+      const res = await http.get<{ metric: MetricRow }>(`/v1/metrics/${ref}`).catch(die)
+      printOutput(res.metric as unknown as Record<string, unknown>, o.output, () => kv([['id', res.metric.shortId], ['code', res.metric.code], ['name', res.metric.name], ['aggregation', res.metric.aggregation], ['unit', res.metric.unit ?? '—'], ['full_id', res.metric.id]]), 'code')
+    }))
+  cmd.addCommand(new Command('update').argument('<ref>').description('Update a metric')
+    .option('--name <name>').option('--agg <aggregation>').option('--unit <unit>')
+    .action(async (ref: string, o: { name?: string; agg?: string; unit?: string }) => {
+      const body: Record<string, unknown> = {}
+      if (o.name !== undefined) body['name'] = o.name
+      if (o.agg !== undefined) body['aggregation'] = o.agg
+      if (o.unit !== undefined) body['unit'] = o.unit
+      if (!Object.keys(body).length) { warn('Provide a field to update.'); return }
+      const res = await http.patch<{ metric: MetricRow }>(`/v1/metrics/${ref}`, body).catch(die)
+      success('Metric updated.'); kv([['code', res.metric.code]])
+    }))
+  cmd.addCommand(new Command('delete').alias('rm').argument('<ref>').description('Archive a metric')
+    .action(async (ref: string) => { await http.del(`/v1/metrics/${ref}`).catch(die); success(`Metric deleted: ${ref}`) }))
+  return cmd
+}
+
+// ── plans ─────────────────────────────────────────────────────────────────────
+function plansCommand(http: ApiClient, cli: string): Command {
+  const list = async (opts: { output: string }) => {
+    const res = await http.get<{ plans: PlanRow[] }>('/v1/plans').catch(die)
+    printOutput(res.plans, opts.output, (wide) => {
+      table(res.plans, [
+        { key: 'shortId', label: 'ID' },
+        { key: 'code', label: 'CODE' },
+        { key: 'name', label: 'NAME' },
+        { key: 'baseAmountCents', label: 'BASE', fmt: (v, r) => fmtMoney(v as number, (r as PlanRow).currency) },
+        { key: 'charges', label: 'CHARGES', fmt: (v) => String((v as unknown[])?.length ?? 0) },
+        { key: 'id', label: 'FULL ID', wide: true },
+      ] as ColDef<PlanRow>[], { wide, emptyHint: `No plans yet.  Run: ${cli} billing plans create --code <c> --name <n> --currency USD` })
+      summary(`${res.plans.length} plan${res.plans.length !== 1 ? 's' : ''}`)
+    }, 'id')
+  }
+  const cmd = new Command('plans').alias('plan').description('Plans + usage charges').option(...outputOption()).action(list)
+  cmd.addCommand(new Command('ls').option(...outputOption()).description('List plans')
+    .action(function (this: Command) { const s = this.opts() as { output?: string }; const p = (this.parent?.opts() ?? {}) as { output?: string }; return list({ output: s.output && s.output !== 'table' ? s.output : p.output ?? 'table' }) }))
+  cmd.addCommand(new Command('create').description('Create a plan')
+    .requiredOption('--code <code>', 'Unique code')
+    .requiredOption('--name <name>', 'Display name')
+    .requiredOption('--currency <cur>', 'ISO-4217 currency')
+    .option('--base <amount>', 'Recurring base fee, e.g. 29.00', '0')
+    .option('--charge <spec...>', 'Usage charge "metricCode:unitPrice" (repeatable)')
+    .action(async (o: { code: string; name: string; currency: string; base: string; charge?: string[] }) => {
+      const body = { code: o.code, name: o.name, currency: o.currency, baseAmountCents: toCents(o.base, '--base'), charges: (o.charge ?? []).map(parseCharge) }
+      const res = await http.post<{ plan: PlanRow }>('/v1/plans', body).catch(die)
+      success(`Plan created: ${res.plan.code}`); kv([['id', res.plan.shortId], ['code', res.plan.code], ['base', fmtMoney(res.plan.baseAmountCents, res.plan.currency)], ['charges', String(res.plan.charges.length)]])
+    }))
+  cmd.addCommand(new Command('get').argument('<ref>').description('Show a plan (base + charges)').option(...outputOption())
+    .action(async (ref: string, o: { output: string }) => {
+      const res = await http.get<{ plan: PlanRow }>(`/v1/plans/${ref}`).catch(die)
+      const p = res.plan
+      printOutput(p as unknown as Record<string, unknown>, o.output, () => {
+        kv([['id', p.shortId], ['code', p.code], ['name', p.name], ['base', fmtMoney(p.baseAmountCents, p.currency)], ['full_id', p.id]])
+        if (p.charges.length) {
+          console.log(`  ${clr.dim}── charges ──${clr.reset}`)
+          table(p.charges, [{ key: 'metricCode', label: 'METRIC' }, { key: 'unitAmountCents', label: 'UNIT PRICE', fmt: (v) => fmtMoney(v as number, p.currency) }] as ColDef<PlanRow['charges'][number]>[])
+        }
+      }, 'code')
+    }))
+  cmd.addCommand(new Command('update').argument('<ref>').description('Update a plan (--charge replaces all charges)')
+    .option('--name <name>').option('--base <amount>').option('--charge <spec...>')
+    .action(async (ref: string, o: { name?: string; base?: string; charge?: string[] }) => {
+      const body: Record<string, unknown> = {}
+      if (o.name !== undefined) body['name'] = o.name
+      if (o.base !== undefined) body['baseAmountCents'] = toCents(o.base, '--base')
+      if (o.charge !== undefined) body['charges'] = o.charge.map(parseCharge)
+      if (!Object.keys(body).length) { warn('Provide a field to update.'); return }
+      const res = await http.patch<{ plan: PlanRow }>(`/v1/plans/${ref}`, body).catch(die)
+      success('Plan updated.'); kv([['code', res.plan.code]])
+    }))
+  cmd.addCommand(new Command('delete').alias('rm').argument('<ref>').description('Archive a plan')
+    .action(async (ref: string) => { await http.del(`/v1/plans/${ref}`).catch(die); success(`Plan deleted: ${ref}`) }))
+  return cmd
+}
+
+// ── subscriptions ─────────────────────────────────────────────────────────────
+type SubRow = { id: string; shortId: string; customerName: string | null; customerId: string; planCode: string; status: string; currency: string; currentPeriodStart: number; currentPeriodEnd: number }
+function subscriptionsCommand(http: ApiClient, cli: string): Command {
+  const list = async (opts: { output: string; status?: string }) => {
+    const q = opts.status ? `?status=${encodeURIComponent(opts.status)}` : ''
+    const res = await http.get<{ subscriptions: SubRow[] }>(`/v1/subscriptions${q}`).catch(die)
+    printOutput(res.subscriptions, opts.output, (wide) => {
+      table(res.subscriptions, [
+        { key: 'shortId', label: 'ID' },
+        { key: 'customerName', label: 'CUSTOMER', fmt: (v, r) => (v as string) ?? (r as SubRow).customerId },
+        { key: 'planCode', label: 'PLAN' },
+        { key: 'status', label: 'STATUS' },
+        { key: 'currentPeriodEnd', label: 'PERIOD END', fmt: (v) => fmtDate(v as number) },
+        { key: 'currentPeriodStart', label: 'PERIOD START', wide: true, fmt: (v) => fmtDate(v as number) },
+        { key: 'id', label: 'FULL ID', wide: true },
+      ] as ColDef<SubRow>[], { wide, emptyHint: `No subscriptions yet.  Run: ${cli} billing subscriptions create --customer <ref> --plan <code>` })
+      summary(`${res.subscriptions.length} subscription${res.subscriptions.length !== 1 ? 's' : ''}`)
+    }, 'id')
+  }
+  const cmd = new Command('subscriptions').aliases(['subs', 'subscription']).description('Customer subscriptions to plans')
+    .option(...outputOption()).option('--status <status>', 'active | canceled').action(list)
+  cmd.addCommand(new Command('ls').option(...outputOption()).option('--status <status>').description('List subscriptions')
+    .action(function (this: Command) { const s = this.opts() as { output?: string; status?: string }; const p = (this.parent?.opts() ?? {}) as { output?: string; status?: string }; return list({ output: s.output && s.output !== 'table' ? s.output : p.output ?? 'table', status: s.status ?? p.status }) }))
+  cmd.addCommand(new Command('create').description('Subscribe a customer to a plan')
+    .requiredOption('--customer <ref>', 'Customer id / short_id / external_id')
+    .requiredOption('--plan <ref>', 'Plan id / short_id / code')
+    .action(async (o: { customer: string; plan: string }) => {
+      const res = await http.post<{ subscription: SubRow }>('/v1/subscriptions', { customerId: o.customer, planId: o.plan }).catch(die)
+      success(`Subscribed ${res.subscription.customerName ?? res.subscription.customerId} to ${res.subscription.planCode}`)
+      kv([['id', res.subscription.shortId], ['plan', res.subscription.planCode], ['period ends', fmtDate(res.subscription.currentPeriodEnd)]])
+    }))
+  cmd.addCommand(new Command('get').argument('<ref>').description('Show a subscription').option(...outputOption())
+    .action(async (ref: string, o: { output: string }) => {
+      const res = await http.get<{ subscription: SubRow }>(`/v1/subscriptions/${ref}`).catch(die)
+      const s = res.subscription
+      printOutput(s as unknown as Record<string, unknown>, o.output, () => kv([
+        ['id', s.shortId], ['customer', s.customerName ?? s.customerId], ['plan', s.planCode], ['status', s.status],
+        ['period', `${fmtDate(s.currentPeriodStart)} → ${fmtDate(s.currentPeriodEnd)}`], ['full_id', s.id],
+      ]), 'id')
+    }))
+  cmd.addCommand(new Command('cancel').argument('<ref>').description('Cancel a subscription').option('--reason <reason>')
+    .action(async (ref: string, o: { reason?: string }) => {
+      const res = await http.post<{ subscription: SubRow }>(`/v1/subscriptions/${ref}/cancel`, { reason: o.reason ?? '' }).catch(die)
+      success(`Subscription canceled: ${res.subscription.shortId}`)
+    }))
+  return cmd
+}
+
+// ── usage (metering) ────────────────────────────────────────────────────────
+type UsageRow = { id: string; subscriptionId: string; metricCode: string; quantity: number; period: number; transactionId: string; createdAt: number }
+type RatedLine = { metricCode: string; aggregation: string; quantity: number; unitAmountCents: number; amountCents: number }
+type PeriodRating = { subscriptionId: string; planCode: string; currency: string; period: number; periodStart: number; periodEnd: number; baseAmountCents: number; lines: RatedLine[]; totalCents: number }
+
+function usageCommand(http: ApiClient, cli: string): Command {
+  const cmd = new Command('usage').description('Usage metering — record events, list, and preview rating')
+  cmd.addCommand(new Command('record').description('Record a usage event (idempotent by --txn)')
+    .requiredOption('--subscription <ref>', 'Subscription id / short_id')
+    .requiredOption('--metric <code>', 'Metric code (must be defined)')
+    .requiredOption('--quantity <n>', 'Metered quantity')
+    .requiredOption('--txn <id>', 'Idempotency key — unique per subscription')
+    .action(async (o: { subscription: string; metric: string; quantity: string; txn: string }) => {
+      const quantity = Number(o.quantity)
+      if (!Number.isFinite(quantity) || quantity < 0) fatal(`--quantity must be a non-negative number, got '${o.quantity}'`)
+      const res = await http.post<{ usage: UsageRow }>('/v1/usage', { subscriptionId: o.subscription, metricCode: o.metric, quantity, transactionId: o.txn }).catch(die)
+      success(`Usage recorded: ${res.usage.metricCode} ×${res.usage.quantity}`)
+      kv([['txn', res.usage.transactionId], ['metric', res.usage.metricCode], ['quantity', String(res.usage.quantity)]])
+    }))
+  cmd.addCommand(new Command('ls').description('List usage for a subscription').option(...outputOption())
+    .requiredOption('--subscription <ref>', 'Subscription id / short_id')
+    .option('--period <ms>', 'Period start (epoch ms) to filter')
+    .action(async (o: { subscription: string; period?: string; output: string }) => {
+      const q = new URLSearchParams({ subscription: o.subscription })
+      if (o.period) q.set('period', o.period)
+      const res = await http.get<{ usage: UsageRow[] }>(`/v1/usage?${q.toString()}`).catch(die)
+      printOutput(res.usage, o.output, (wide) => {
+        table(res.usage, [
+          { key: 'transactionId', label: 'TXN' },
+          { key: 'metricCode', label: 'METRIC' },
+          { key: 'quantity', label: 'QTY' },
+          { key: 'createdAt', label: 'AT', fmt: (v) => fmtDate(v as number) },
+          { key: 'period', label: 'PERIOD', wide: true, fmt: (v) => fmtDate(v as number) },
+          { key: 'id', label: 'FULL ID', wide: true },
+        ] as ColDef<UsageRow>[], { wide, emptyHint: `No usage yet.  Run: ${cli} billing usage record --subscription <ref> --metric <code> --quantity <n> --txn <id>` })
+        summary(`${res.usage.length} event${res.usage.length !== 1 ? 's' : ''}`)
+      }, 'id')
+    }))
+  cmd.addCommand(new Command('rate').description('Preview what a subscription period would bill').option(...outputOption())
+    .requiredOption('--subscription <ref>', 'Subscription id / short_id')
+    .option('--period <ms>', 'Period start (epoch ms); defaults to the current period')
+    .action(async (o: { subscription: string; period?: string; output: string }) => {
+      const q = o.period ? `?period=${encodeURIComponent(o.period)}` : ''
+      const res = await http.get<{ rating: PeriodRating }>(`/v1/subscriptions/${o.subscription}/rating${q}`).catch(die)
+      const r = res.rating
+      printOutput(r as unknown as Record<string, unknown>, o.output, () => {
+        kv([['plan', r.planCode], ['period', `${fmtDate(r.periodStart)} → ${fmtDate(r.periodEnd)}`], ['base', fmtMoney(r.baseAmountCents, r.currency)]])
+        if (r.lines.length) {
+          console.log(`  ${clr.dim}── usage ──${clr.reset}`)
+          table(r.lines, [
+            { key: 'metricCode', label: 'METRIC' },
+            { key: 'aggregation', label: 'AGG' },
+            { key: 'quantity', label: 'QTY' },
+            { key: 'unitAmountCents', label: 'UNIT', fmt: (v) => fmtMoney(v as number, r.currency) },
+            { key: 'amountCents', label: 'AMOUNT', fmt: (v) => fmtMoney(v as number, r.currency) },
+          ] as ColDef<RatedLine>[])
+        }
+        summary(`total ${fmtMoney(r.totalCents, r.currency)}`)
+      }, 'planCode')
+    }))
+  return cmd
+}
+
+// ── close (period-close cron) ─────────────────────────────────────────────────
+type CloseResult = { subscriptionShortId: string; period: number; invoiceNumber: number | null; totalCents: number; currency: string; status: string; reason?: string }
+type CloseReport = { locked: boolean; closed: CloseResult[]; skipped: CloseResult[] }
+
+function closeCommand(http: ApiClient): Command {
+  return new Command('close')
+    .description('Close due subscription-periods → finalized invoices (idempotent, locked)')
+    .option('--subscription <ref>', 'Close one subscription (default: all due active)')
+    .option('--force', 'Close the current period even if it has not ended yet')
+    .option('--due-in <days>', 'Invoice due date, N days from now')
+    .option(...outputOption())
+    .action(async (o: { subscription?: string; force?: boolean; dueIn?: string; output: string }) => {
+      const body: Record<string, unknown> = {}
+      if (o.subscription) body['subscriptionId'] = o.subscription
+      if (o.force) body['force'] = true
+      if (o.dueIn) {
+        const days = Number(o.dueIn); if (!Number.isInteger(days) || days < 0) fatal(`--due-in must be a non-negative integer, got '${o.dueIn}'`)
+        body['dueAt'] = Date.now() + days * 86_400_000
+      }
+      const res = await http.post<{ report: CloseReport }>('/v1/close', body).catch(die)
+      const rep = res.report
+      const rows = [...rep.closed, ...rep.skipped]
+      printOutput(rep as unknown as Record<string, unknown>, o.output, () => {
+        table(rows, [
+          { key: 'subscriptionShortId', label: 'SUB' },
+          { key: 'status', label: 'STATUS' },
+          { key: 'invoiceNumber', label: 'INVOICE', fmt: (v) => (v == null ? '—' : `#${v}`) },
+          { key: 'totalCents', label: 'TOTAL', fmt: (v, r) => fmtMoney(v as number, (r as CloseResult).currency) },
+          { key: 'reason', label: 'NOTE', fmt: (v) => (v as string) ?? '' },
+          { key: 'period', label: 'PERIOD', wide: true, fmt: (v) => fmtDate(v as number) },
+        ] as ColDef<CloseResult>[], { emptyHint: 'No subscriptions to close.' })
+        summary(`${rep.closed.length} closed, ${rep.skipped.length} skipped${rep.locked ? '' : `  ${clr.dim}(no lock)${clr.reset}`}`)
+      }, 'subscriptionShortId')
+    })
+}
+
+export function buildBillingCommand(deps: BillingCliDeps): Command {
+  const { http } = deps
+  const cli = deps.cliName ?? 'cli'
+  const billing = new Command('billing').alias('bill').description('Usage-based billing — metrics, plans, subscriptions, usage, close')
+  billing.addCommand(metricsCommand(http, cli))
+  billing.addCommand(plansCommand(http, cli))
+  billing.addCommand(subscriptionsCommand(http, cli))
+  billing.addCommand(usageCommand(http, cli))
+  billing.addCommand(closeCommand(http))
+  return billing
+}

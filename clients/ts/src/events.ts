@@ -1,0 +1,129 @@
+import { z } from 'zod'
+import { defineAggregate } from '@baseworks/foldbase'
+
+/**
+ * Event catalogs for billing-service (the billing product core) — the config
+ * layer this slice: `metric` (a billable metric definition) and `plan` (a plan
+ * with per-metric charges). Later slices add `subscription` and `usage`.
+ *
+ * MONEY IS INTEGER CENTS (never a float). Optional strings default to `''` and
+ * JSON blobs are serialized, keeping foldbase columns stable. Tenant = org id.
+ */
+
+// ── metric ──────────────────────────────────────────────────────────────────
+// How usage is aggregated over a period. `count` ignores the event quantity;
+// `sum` adds it; `max` takes the peak.
+export const Aggregation = z.enum(['count', 'sum', 'max'])
+export type Aggregation = z.infer<typeof Aggregation>
+
+export const MetricEvents = defineAggregate('metric', {
+  MetricCreated: z.object({
+    code: z.string().min(1),       // unique per org, referenced by charges + usage
+    name: z.string().min(1),
+    aggregation: Aggregation,
+    unit: z.string(),              // display unit, e.g. 'requests', 'GB'
+    shortId: z.string().min(1),
+    at: z.number().int(),
+  }),
+  MetricUpdated: z.object({
+    name: z.string().min(1),
+    aggregation: Aggregation,
+    unit: z.string(),
+    at: z.number().int(),
+  }),
+  MetricArchived: z.object({ reason: z.string().optional() }),
+})
+
+// ── plan ────────────────────────────────────────────────────────────────────
+// A plan = a recurring base fee + usage charges. A charge is standard per-unit
+// pricing on a metric: `unitAmountCents` per aggregated unit. Charges are carried
+// as a serialized JSON array (foldbase single-model); the service rates them.
+export const Interval = z.enum(['monthly'])
+export type Interval = z.infer<typeof Interval>
+
+export const PlanEvents = defineAggregate('plan', {
+  PlanCreated: z.object({
+    code: z.string().min(1),        // unique per org
+    name: z.string().min(1),
+    currency: z.string().length(3),
+    interval: Interval,
+    baseAmountCents: z.number().int(),  // recurring base fee (0 = usage-only)
+    charges: z.string(),                // JSON: [{ metricCode, unitAmountCents }]
+    shortId: z.string().min(1),
+    at: z.number().int(),
+  }),
+  PlanUpdated: z.object({
+    name: z.string().min(1),
+    baseAmountCents: z.number().int(),
+    charges: z.string(),
+    at: z.number().int(),
+  }),
+  PlanArchived: z.object({ reason: z.string().optional() }),
+})
+
+// ── subscription ──────────────────────────────────────────────────────────────
+// A customer on a plan, billed each period. The current period bounds are carried
+// on the row so period-close (F4d) knows what to bill and can advance them.
+// `customerName` / `planCode` are snapshots for display (ADR-008: reference by id).
+export const SubscriptionStatus = z.enum(['active', 'canceled'])
+export type SubscriptionStatus = z.infer<typeof SubscriptionStatus>
+
+export const SubscriptionEvents = defineAggregate('subscription', {
+  SubscriptionCreated: z.object({
+    customerId: z.string().min(1),
+    customerName: z.string(),
+    planId: z.string().min(1),
+    planCode: z.string(),
+    currency: z.string().length(3),
+    currentPeriodStart: z.number().int(),
+    currentPeriodEnd: z.number().int(),
+    startedAt: z.number().int(),
+    shortId: z.string().min(1),
+    at: z.number().int(),
+  }),
+  // Advance to the next period (period-close, F4d).
+  SubscriptionPeriodRolled: z.object({
+    currentPeriodStart: z.number().int(),
+    currentPeriodEnd: z.number().int(),
+    at: z.number().int(),
+  }),
+  SubscriptionCanceled: z.object({
+    reason: z.string(),
+    at: z.number().int(),
+  }),
+})
+
+// ── usage ───────────────────────────────────────────────────────────────────
+// Metering is append-only (ADR-011): each usage event is its OWN stream whose id
+// is deterministic from the caller's idempotency key —
+// `usageId = sha256(subscriptionId + ':' + transactionId)`. Re-ingesting the same
+// transactionId re-targets the same stream and the version-0 append conflicts →
+// idempotent no-op. No live counter, no single-writer. The counter for a
+// (subscription, metric, period) is SUM/COUNT/MAX over `read_usage` at read time.
+export const UsageEvents = defineAggregate('usage', {
+  UsageRecorded: z.object({
+    subscriptionId: z.string().min(1),   // subscription stream id
+    metricCode: z.string().min(1),       // the metered metric (must exist)
+    quantity: z.number(),                // decimal-safe; count ignores it, sum/max use it
+    period: z.number().int(),            // the subscription period start this belongs to
+    transactionId: z.string().min(1),    // caller idempotency key (unique per subscription)
+    at: z.number().int(),
+  }),
+})
+
+// ── close (period-close markers) ──────────────────────────────────────────────
+// Period-close is idempotent (ADR-011 §3): closing a (subscription, period) emits
+// `PeriodClosed` on a deterministic stream — id = sha256('close:' + subscriptionId
+// + ':' + period). A re-run (or a resumed crash) re-targets the same stream, the
+// version-0 append conflicts, and the close is skipped → exactly one invoice per
+// subscription-period. `invoiceId` is '' when nothing was billable.
+export const CloseEvents = defineAggregate('close', {
+  PeriodClosed: z.object({
+    subscriptionId: z.string().min(1),
+    period: z.number().int(),
+    invoiceId: z.string(),
+    totalCents: z.number().int(),
+    currency: z.string(),
+    at: z.number().int(),
+  }),
+})

@@ -1,0 +1,10 @@
+[app]
+name  = "billing-service"
+image = "ghcr.io/dotlabshq/billing-service:0.1.0"
+
+# billing-service = the usage-based billing product core (metrics, plans, later
+# subscriptions/usage/period-close). Org-scoped over the shared foldbase; composes
+# the customers/catalog/invoice legos. Verifies membership via org-service.
+[env]
+# FOLDBASE_SERVICE_URL, ORG_SERVICE_URL — injected. (CUSTOMERS_/INVOICE_SERVICE_URL
+# added when subscriptions + period-close land.)
