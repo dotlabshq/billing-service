@@ -18,7 +18,7 @@
     "@baseworks/foldbase": "^0.1.1",
     "@baseworks/invoice": "^0.1.0",
     "@baseworks/org": "^0.2.0",
-    "@baseworks/sdk": "^0.1.0",
+    "@baseworks/sdk": "^0.1.2",
     "ioredis": "5.10.1"
   },
   "devDependencies": {

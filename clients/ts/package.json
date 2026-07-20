@@ -1,17 +1,28 @@
 {
   "name": "@baseworks/billing",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Billing capability: typed HTTP client, event catalog, projections, and CLI plugin for billing-service (usage-based billing: metrics, plans, subscriptions, usage). Contract-first, versioned with the service.",
   "type": "module",
-  "publishConfig": { "access": "public" },
+  "publishConfig": {
+    "access": "public"
+  },
   "exports": {
     ".": "./dist/client.js",
     "./events": "./dist/events.js",
     "./projections": "./dist/projections.js",
-    "./cli": "./dist/cli.js"
+    "./cli": "./dist/cli.js",
+    "./graphql": "./dist/graphql.js"
   },
-  "files": ["dist", "src"],
-  "scripts": { "build": "tsup", "typecheck": "tsc --noEmit", "test": "vitest run", "test:watch": "vitest" },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "scripts": {
+    "build": "tsup",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
   "dependencies": {
     "@baseworks/cli": "^0.2.0",
     "@baseworks/foldbase": "workspace:*",
