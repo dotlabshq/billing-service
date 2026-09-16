@@ -37,18 +37,28 @@ Money is **integer cents** everywhere.
 
 | Method | Path | |
 |---|---|---|
-| `GET/POST` | `/v1/metrics` | list / create |
-| `GET/PATCH/DELETE` | `/v1/metrics/:ref` | one metric |
-| `GET/POST` | `/v1/plans` | list / create |
-| `GET/PATCH/DELETE` | `/v1/plans/:ref` | one plan |
-| `GET` | `/v1/subscriptions` | list (`?status`) |
-| `GET` | `/v1/subscriptions/:ref` | one subscription |
-| `POST` | `/v1/subscriptions` | subscribe a customer to a plan (resolves the customer) |
-| `POST` | `/v1/subscriptions/:ref/cancel` | cancel |
-| `GET` | `/v1/subscriptions/:ref/rating` | rate the period (`?period`) — base + usage, no invoice |
-| `GET` | `/v1/usage` | list usage (`?subscription`, `?period`) |
-| `POST` | `/v1/usage` | record a usage event (idempotent by `transactionId`) |
-| `POST` | `/v1/close` | close due periods → invoices (`{subscriptionId?, force?, asOf?, dueAt?}`) |
+| `GET/POST` | `/metrics` | list / create |
+| `GET/PATCH/DELETE` | `/metrics/:ref` | one metric |
+| `GET/POST` | `/plans` | list / create |
+| `GET/PATCH/DELETE` | `/plans/:ref` | one plan |
+| `GET` | `/subscriptions` | list (`?status`) |
+| `GET` | `/subscriptions/:ref` | one subscription |
+| `POST` | `/subscriptions` | subscribe a customer to a plan (resolves the customer) |
+| `POST` | `/subscriptions/:ref/cancel` | cancel |
+| `GET` | `/subscriptions/:ref/rating` | rate the period (`?period`) — base + usage, no invoice |
+| `GET` | `/usage` | list usage (`?subscription`, `?period`) |
+| `POST` | `/usage` | record a usage event (idempotent by `transactionId`) |
+| `POST` | `/close` | close due periods → invoices (`{subscriptionId?, force?, asOf?, dueAt?}`) |
+
+## The org is resolved, not taken at its word
+
+`X-Org-Id` may name an organization by id, slug or short id (ADR-042 §3). The
+org id is also the storage tenant, so taking the header verbatim would give one
+organization two sets of plans and two sets of close markers — and a close
+marker that cannot be found is a second invoice.
+
+The PDP answers with the scope it resolved, and that canonical id is what this
+service stores against.
 
 ## Env
 

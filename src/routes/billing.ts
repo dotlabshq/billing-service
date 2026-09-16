@@ -40,6 +40,12 @@ function fail(err: unknown): never {
  *  + X-Org-Id, org membership via org-service. Subscriptions resolve the customer
  *  against customers-service; period-close finalizes invoices via invoice-service
  *  and takes an optional Redis lock. `*BaseUrl` + `kv` are injected. */
+/**
+ * Routes live at the service ROOT. A gateway publishes the realm at
+ * `/v1/billing/...` and strips that prefix (ADR-042 §4), so the service never
+ * encodes where it happens to be mounted; app.ts also mounts them under `/v1`
+ * for callers that predate the gateway.
+ */
 export function billingRouter(store: Store, orgBaseUrl: string, customersBaseUrl: string, invoiceBaseUrl: string, kv: Redis | null) {
   const app = new Hono()
   app.use('*', requireAuth)
@@ -80,67 +86,67 @@ export function billingRouter(store: Store, orgBaseUrl: string, customersBaseUrl
   }
 
   // metrics
-  app.get('/v1/metrics', async (c) => c.json({ metrics: await store.listMetrics(orgOf(c)) }))
-  app.get('/v1/metrics/:ref', async (c) => {
+  app.get('/metrics', async (c) => c.json({ metrics: await store.listMetrics(orgOf(c)) }))
+  app.get('/metrics/:ref', async (c) => {
     const metric = await store.getMetric(orgOf(c), c.req.param('ref'))
     return metric ? c.json({ metric }) : c.json({ error: 'not_found', message: 'Metric not found' }, 404)
   })
-  app.post('/v1/metrics', zValidator('json', CreateMetric), async (c) => c.json({ metric: await store.createMetric(orgOf(c), c.req.valid('json'), actorOf(c)).catch(fail) }, 201))
-  app.patch('/v1/metrics/:ref', zValidator('json', UpdateMetric), async (c) => c.json({ metric: await store.updateMetric(orgOf(c), c.req.param('ref'), c.req.valid('json'), actorOf(c)).catch(fail) }))
-  app.delete('/v1/metrics/:ref', async (c) => { await store.archiveMetric(orgOf(c), c.req.param('ref'), actorOf(c)).catch(fail); return c.body(null, 204) })
+  app.post('/metrics', zValidator('json', CreateMetric), async (c) => c.json({ metric: await store.createMetric(orgOf(c), c.req.valid('json'), actorOf(c)).catch(fail) }, 201))
+  app.patch('/metrics/:ref', zValidator('json', UpdateMetric), async (c) => c.json({ metric: await store.updateMetric(orgOf(c), c.req.param('ref'), c.req.valid('json'), actorOf(c)).catch(fail) }))
+  app.delete('/metrics/:ref', async (c) => { await store.archiveMetric(orgOf(c), c.req.param('ref'), actorOf(c)).catch(fail); return c.body(null, 204) })
 
   // plans
-  app.get('/v1/plans', async (c) => c.json({ plans: await store.listPlans(orgOf(c)) }))
-  app.get('/v1/plans/:ref', async (c) => {
+  app.get('/plans', async (c) => c.json({ plans: await store.listPlans(orgOf(c)) }))
+  app.get('/plans/:ref', async (c) => {
     const plan = await store.getPlan(orgOf(c), c.req.param('ref'))
     return plan ? c.json({ plan }) : c.json({ error: 'not_found', message: 'Plan not found' }, 404)
   })
-  app.post('/v1/plans', zValidator('json', CreatePlan), async (c) => c.json({ plan: await store.createPlan(orgOf(c), c.req.valid('json'), actorOf(c)).catch(fail) }, 201))
-  app.patch('/v1/plans/:ref', zValidator('json', UpdatePlan), async (c) => c.json({ plan: await store.updatePlan(orgOf(c), c.req.param('ref'), c.req.valid('json'), actorOf(c)).catch(fail) }))
-  app.delete('/v1/plans/:ref', async (c) => { await store.archivePlan(orgOf(c), c.req.param('ref'), actorOf(c)).catch(fail); return c.body(null, 204) })
+  app.post('/plans', zValidator('json', CreatePlan), async (c) => c.json({ plan: await store.createPlan(orgOf(c), c.req.valid('json'), actorOf(c)).catch(fail) }, 201))
+  app.patch('/plans/:ref', zValidator('json', UpdatePlan), async (c) => c.json({ plan: await store.updatePlan(orgOf(c), c.req.param('ref'), c.req.valid('json'), actorOf(c)).catch(fail) }))
+  app.delete('/plans/:ref', async (c) => { await store.archivePlan(orgOf(c), c.req.param('ref'), actorOf(c)).catch(fail); return c.body(null, 204) })
 
   // subscriptions
-  app.get('/v1/subscriptions', async (c) => {
+  app.get('/subscriptions', async (c) => {
     const status = c.req.query('status')
     return c.json({ subscriptions: await store.listSubscriptions(orgOf(c), status ? { status } : {}) })
   })
-  app.get('/v1/subscriptions/:ref', async (c) => {
+  app.get('/subscriptions/:ref', async (c) => {
     const subscription = await store.getSubscription(orgOf(c), c.req.param('ref'))
     return subscription ? c.json({ subscription }) : c.json({ error: 'not_found', message: 'Subscription not found' }, 404)
   })
-  app.post('/v1/subscriptions', zValidator('json', CreateSub), async (c) => {
+  app.post('/subscriptions', zValidator('json', CreateSub), async (c) => {
     const body = c.req.valid('json')
     const customer = await resolveCustomer(orgOf(c), bearerOf(c), body.customerId).catch(fail)
     const subscription = await store.createSubscription(orgOf(c), { customerId: customer.id, customerName: customer.name, planRef: body.planId }, actorOf(c)).catch(fail)
     return c.json({ subscription }, 201)
   })
-  app.post('/v1/subscriptions/:ref/cancel', zValidator('json', CancelSub), async (c) => {
+  app.post('/subscriptions/:ref/cancel', zValidator('json', CancelSub), async (c) => {
     const subscription = await store.cancelSubscription(orgOf(c), c.req.param('ref'), c.req.valid('json').reason ?? '', actorOf(c)).catch(fail)
     return c.json({ subscription })
   })
 
   // rating preview — what a subscription's period would bill (no invoice)
-  app.get('/v1/subscriptions/:ref/rating', async (c) => {
+  app.get('/subscriptions/:ref/rating', async (c) => {
     const period = c.req.query('period')
     const rating = await store.rateSubscriptionPeriod(orgOf(c), c.req.param('ref'), period ? { period: Number(period) } : {}).catch(fail)
     return c.json({ rating })
   })
 
   // usage (metering)
-  app.get('/v1/usage', async (c) => {
+  app.get('/usage', async (c) => {
     const subscriptionId = c.req.query('subscription')
     if (!subscriptionId) return c.json({ error: 'subscription_required', message: 'Missing ?subscription=<ref>' }, 400)
     const period = c.req.query('period')
     const usage = await store.listUsage(orgOf(c), { subscriptionId, ...(period ? { period: Number(period) } : {}) }).catch(fail)
     return c.json({ usage })
   })
-  app.post('/v1/usage', zValidator('json', RecordUsage), async (c) => {
+  app.post('/usage', zValidator('json', RecordUsage), async (c) => {
     const usage = await store.recordUsage(orgOf(c), c.req.valid('json'), actorOf(c)).catch(fail)
     return c.json({ usage }, 201)
   })
 
   // period close — rate due subscription-periods → finalized invoices (idempotent, locked)
-  app.post('/v1/close', zValidator('json', CloseBody), async (c) => {
+  app.post('/close', zValidator('json', CloseBody), async (c) => {
     const orgId = orgOf(c); const bearer = bearerOf(c)
     const invoices = createInvoiceClient({ baseUrl: invoiceBaseUrl, token: bearer, orgId })
     const invoicer: Invoicer = async (o) => {

@@ -17,8 +17,8 @@ function resolveBase(name: string, gatewayPath: string): string {
   return url
 }
 const orgBaseUrl = resolveBase('org', '/org')
-const customersBaseUrl = resolveBase('customers', '')
-const invoiceBaseUrl = resolveBase('invoice', '')
+const customersBaseUrl = resolveBase('customers', '/customers')
+const invoiceBaseUrl = resolveBase('invoice', '/invoice')
 
 // Optional cache for the period-close lock (KV_CACHE_URL → ioredis). Absent = no lock;
 // correctness still holds via the per-(subscription, period) marker (ADR-011 §3).

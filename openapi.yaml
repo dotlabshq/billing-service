@@ -1,0 +1,491 @@
+openapi: 3.1.0
+info:
+  title: billing-service
+  version: "1.0"
+  description: |
+    Usage-based billing: what a customer is subscribed to, what they used, and
+    what that comes to at the end of a period.
+
+    Four things, in the order they depend on each other:
+
+    - **Metrics** are the meters. A metric says how its readings combine —
+      `count`, `sum` or `max` — because "how much did they use" has more than
+      one honest answer.
+    - **Plans** carry a base amount and a per-metric rate. A plan's charges
+      reference metric codes that must already exist.
+    - **Subscriptions** bind a customer to a plan and snapshot the plan code and
+      currency, so changing a plan does not silently re-price a live
+      subscription. They carry the current period.
+    - **Usage** is append-only and idempotent per `transactionId`: re-sending
+      one is a no-op rather than double-counting. There is no live counter and
+      no single writer, which is what lets meters be written from anywhere.
+
+    **Closing a period** rates the usage, raises an invoice through
+    invoice-service, writes a close marker and rolls the subscription forward.
+    The marker is what makes it idempotent: re-running produces one invoice per
+    subscription-period, and a crash halfway resumes rather than duplicating.
+
+    Money is integer minor units everywhere.
+
+    **Every request names an org.** `X-Org-Id` carries it — an id, a slug or a
+    short id — and this service asks org-service whether the caller is a member.
+    The resolved org id is also the storage tenant.
+
+    Routes live at the service root; a gateway publishes them at
+    `/v1/billing/...` and strips that prefix (ADR-042 §4). `/v1` is also mounted
+    here for callers that predate the gateway.
+
+servers:
+  - url: https://example.com/v1/billing
+    description: Behind a gateway
+  - url: http://127.0.0.1:3012
+    description: Direct, for local development
+
+tags:
+  - name: discovery
+  - name: metrics
+  - name: plans
+  - name: subscriptions
+  - name: usage
+
+security:
+  - bearer: []
+
+paths:
+  /healthz:
+    get:
+      tags: [discovery]
+      summary: Liveness
+      security: []
+      responses:
+        "200": { description: ok }
+
+  /.well-known/service:
+    get:
+      tags: [discovery]
+      summary: What this service is
+      security: []
+      responses:
+        "200":
+          description: The manifest
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ServiceManifest" }
+
+  /metrics:
+    get:
+      tags: [metrics]
+      summary: List metrics
+      responses:
+        "200":
+          description: Metrics
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  metrics:
+                    type: array
+                    items: { $ref: "#/components/schemas/Metric" }
+        "400": { description: org_required — no X-Org-Id }
+        "403": { description: Not a member of this org }
+    post:
+      tags: [metrics]
+      summary: Define a meter
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [code, name, aggregation]
+              properties:
+                code: { type: string, description: Unique per org. What usage is recorded against. }
+                name: { type: string }
+                aggregation: { $ref: "#/components/schemas/Aggregation" }
+                unit: { type: string }
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  metric: { $ref: "#/components/schemas/Metric" }
+        "400": { description: Malformed body }
+        "409": { description: That code already exists in this org }
+
+  /metrics/{ref}:
+    parameters:
+      - { name: ref, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [metrics]
+      summary: One metric
+      responses:
+        "200": { description: ok }
+        "404": { description: No such metric in this org }
+    patch:
+      tags: [metrics]
+      summary: Change a metric
+      responses:
+        "200": { description: Changed }
+        "404": { description: No such metric in this org }
+    delete:
+      tags: [metrics]
+      summary: Archive a metric
+      responses:
+        "204": { description: Archived }
+        "404": { description: No such metric in this org }
+
+  /plans:
+    get:
+      tags: [plans]
+      summary: List plans
+      responses:
+        "200":
+          description: Plans
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  plans:
+                    type: array
+                    items: { $ref: "#/components/schemas/Plan" }
+    post:
+      tags: [plans]
+      summary: Define a plan
+      description: |
+        Charges reference metric codes. A charge naming a metric this org does
+        not have is refused, rather than becoming a rate that silently never
+        applies.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [code, name, currency]
+              properties:
+                code: { type: string }
+                name: { type: string }
+                currency: { type: string, minLength: 3, maxLength: 3 }
+                interval: { type: string, enum: [monthly] }
+                baseAmountCents: { type: integer, minimum: 0 }
+                charges:
+                  type: array
+                  items: { $ref: "#/components/schemas/Charge" }
+      responses:
+        "201": { description: Created }
+        "400": { description: Malformed body }
+        "404": { description: A charge names a metric that does not exist }
+        "409": { description: That code already exists in this org }
+
+  /plans/{ref}:
+    parameters:
+      - { name: ref, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [plans]
+      summary: One plan
+      responses:
+        "200": { description: ok }
+        "404": { description: No such plan in this org }
+    patch:
+      tags: [plans]
+      summary: Change a plan
+      description: |
+        Affects what is rated from now on. A live subscription snapshotted the
+        plan code and currency when it began, so a change here does not re-price
+        it retroactively.
+      responses:
+        "200": { description: Changed }
+        "404": { description: No such plan in this org }
+    delete:
+      tags: [plans]
+      summary: Archive a plan
+      responses:
+        "204": { description: Archived }
+        "404": { description: No such plan in this org }
+
+  /subscriptions:
+    get:
+      tags: [subscriptions]
+      summary: List subscriptions
+      parameters:
+        - { name: status, in: query, schema: { type: string, enum: [active, canceled] } }
+      responses:
+        "200":
+          description: Subscriptions
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  subscriptions:
+                    type: array
+                    items: { $ref: "#/components/schemas/Subscription" }
+    post:
+      tags: [subscriptions]
+      summary: Subscribe a customer to a plan
+      description: |
+        The customer is resolved against customers-service, and the plan's code
+        and currency are snapshotted onto the subscription.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [customerId, planId]
+              properties:
+                customerId: { type: string }
+                planId: { type: string }
+      responses:
+        "201": { description: Subscribed }
+        "404": { description: customer_not_found, or no such plan }
+
+  /subscriptions/{ref}:
+    parameters:
+      - { name: ref, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [subscriptions]
+      summary: One subscription
+      responses:
+        "200": { description: ok }
+        "404": { description: No such subscription in this org }
+
+  /subscriptions/{ref}/cancel:
+    parameters:
+      - { name: ref, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [subscriptions]
+      summary: Cancel
+      description: A canceled subscription is skipped by a period close.
+      responses:
+        "200": { description: Canceled }
+        "404": { description: No such subscription in this org }
+
+  /subscriptions/{ref}/rating:
+    parameters:
+      - { name: ref, in: path, required: true, schema: { type: string } }
+      - { name: period, in: query, schema: { type: integer } }
+    get:
+      tags: [subscriptions]
+      summary: What a period comes to, without invoicing it
+      description: |
+        The base amount plus each metric's usage at the plan's rate. Nothing is
+        written — this is the number before anyone commits to it.
+      responses:
+        "200":
+          description: The rating
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Rating" }
+        "404": { description: No such subscription in this org }
+
+  /usage:
+    get:
+      tags: [usage]
+      summary: List usage
+      parameters:
+        - { name: subscription, in: query, schema: { type: string } }
+        - { name: period, in: query, schema: { type: integer } }
+      responses:
+        "200":
+          description: Usage events
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  usage:
+                    type: array
+                    items: { $ref: "#/components/schemas/UsageEvent" }
+    post:
+      tags: [usage]
+      summary: Record a reading
+      description: |
+        Idempotent per `transactionId`: the id is hashed into the stream, so
+        re-sending one is a no-op rather than double-counting. Choose an id that
+        identifies the event in the system producing it.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [subscriptionId, metricCode, quantity, transactionId]
+              properties:
+                subscriptionId: { type: string }
+                metricCode: { type: string }
+                quantity: { type: number, minimum: 0 }
+                transactionId: { type: string }
+      responses:
+        "201": { description: Recorded — or the reading this id already made }
+        "400": { description: Malformed body }
+        "404": { description: No such subscription, or no such metric }
+
+  /close:
+    post:
+      tags: [subscriptions]
+      summary: Close due periods and invoice them
+      description: |
+        Walks active subscriptions whose period has ended (or one named
+        subscription), rates each, raises an invoice through invoice-service,
+        writes a close marker and rolls the period forward.
+
+        **Idempotent and resumable.** The marker is per subscription-period, so
+        re-running produces one invoice per period rather than a second one, and
+        a run that died halfway continues from where it stopped. A period that
+        rates to zero is closed without an invoice.
+
+        `force` closes a period that has not ended yet, which is how a test or a
+        one-off correction gets done.
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                subscriptionId: { type: string }
+                force: { type: boolean }
+                asOf: { type: integer }
+                dueAt: { type: integer }
+      responses:
+        "200":
+          description: What was closed and what was skipped
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  closed:
+                    type: array
+                    items: { $ref: "#/components/schemas/CloseResult" }
+                  skipped:
+                    type: array
+                    items: { $ref: "#/components/schemas/CloseResult" }
+        "404": { description: No such subscription in this org }
+        "502": { description: invoice-service could not be reached }
+
+components:
+  securitySchemes:
+    bearer:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+  schemas:
+    Aggregation:
+      type: string
+      enum: [count, sum, max]
+      description: |
+        How a metric's readings combine over a period. `count` is how many
+        times, `sum` is the total, `max` is the high-water mark.
+
+    Metric:
+      type: object
+      properties:
+        id: { type: string }
+        shortId: { type: string }
+        code: { type: string }
+        name: { type: string }
+        aggregation: { $ref: "#/components/schemas/Aggregation" }
+        unit: { type: [string, "null"] }
+        createdAt: { type: integer }
+
+    Charge:
+      type: object
+      required: [metricCode, unitAmountCents]
+      properties:
+        metricCode: { type: string }
+        unitAmountCents: { type: integer, minimum: 0 }
+
+    Plan:
+      type: object
+      properties:
+        id: { type: string }
+        shortId: { type: string }
+        code: { type: string }
+        name: { type: string }
+        currency: { type: string }
+        interval: { type: string }
+        baseAmountCents: { type: integer }
+        charges:
+          type: array
+          items: { $ref: "#/components/schemas/Charge" }
+        createdAt: { type: integer }
+
+    Subscription:
+      type: object
+      properties:
+        id: { type: string }
+        shortId: { type: string }
+        customerId: { type: string }
+        customerName: { type: [string, "null"] }
+        planId: { type: string }
+        planCode:
+          type: string
+          description: Snapshotted when the subscription began.
+        currency: { type: string }
+        status: { type: string, enum: [active, canceled] }
+        currentPeriodStart: { type: integer }
+        currentPeriodEnd: { type: integer }
+        createdAt: { type: integer }
+
+    UsageEvent:
+      type: object
+      properties:
+        id: { type: string }
+        subscriptionId: { type: string }
+        metricCode: { type: string }
+        quantity: { type: number }
+        transactionId: { type: string }
+        period: { type: integer }
+        createdAt: { type: integer }
+
+    Rating:
+      type: object
+      properties:
+        subscriptionId: { type: string }
+        planCode: { type: string }
+        currency: { type: string }
+        period: { type: integer }
+        baseAmountCents: { type: integer }
+        lines:
+          type: array
+          items:
+            type: object
+            properties:
+              metricCode: { type: string }
+              aggregation: { $ref: "#/components/schemas/Aggregation" }
+              quantity: { type: number }
+              unitAmountCents: { type: integer }
+              amountCents: { type: integer }
+        totalCents: { type: integer }
+
+    CloseResult:
+      type: object
+      properties:
+        subscriptionId: { type: string }
+        subscriptionShortId: { type: string }
+        period: { type: integer }
+        invoiceId: { type: [string, "null"] }
+        invoiceNumber: { type: [integer, "null"] }
+        totalCents: { type: integer }
+        currency: { type: string }
+        status: { type: string, enum: [closed, already-closed, skipped] }
+        reason: { type: [string, "null"] }
+
+    ServiceManifest:
+      type: object
+      required: [name, version, api_version]
+      properties:
+        name: { type: string }
+        version: { type: string }
+        api_version: { type: string }
+        openapi_url: { type: string }
+        capabilities:
+          type: array
+          items: { type: string }

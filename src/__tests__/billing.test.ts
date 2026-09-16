@@ -1,0 +1,296 @@
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from 'vitest'
+import {
+  bootTestFoldBase, fakeOrgService, invoicesRaised, makeTestApp, newOrgId, type TestFoldBase,
+} from './setup.js'
+
+type App = Awaited<ReturnType<typeof makeTestApp>>
+type Metric = { id: string; shortId: string; code: string; aggregation: string }
+type Plan = { id: string; shortId: string; code: string; currency: string; baseAmountCents: number }
+type Sub = {
+  id: string; shortId: string; customerId: string; customerName: string | null
+  planCode: string; currency: string; status: string
+  currentPeriodStart: number; currentPeriodEnd: number
+}
+type Rating = { totalCents: number; baseAmountCents: number; lines: { metricCode: string; quantity: number; amountCents: number }[] }
+type CloseReport = {
+  report: {
+    locked: boolean
+    closed: { status: string; totalCents: number; invoiceNumber: number | null }[]
+    skipped: { status: string; reason: string | null }[]
+  }
+}
+
+let fb: TestFoldBase
+let app: App
+let orgId: string
+let restoreOrg: () => void
+
+const CUSTOMER = { id: 'cus_1', name: 'Acme GmbH' }
+const json = <T>(res: Response) => res.json() as Promise<T>
+
+const arrange = (extra: Record<string, string> = {}) =>
+  fakeOrgService({ [orgId]: 'owner', ...extra }, {}, { cus_1: CUSTOMER })
+
+/** A meter, a plan that rates it, and a customer subscribed to that plan. */
+async function scaffold(over: { base?: number; rate?: number; agg?: string } = {}) {
+  await app.post('/metrics', { code: 'api_calls', name: 'API calls', aggregation: over.agg ?? 'sum', unit: 'call' })
+  const { plan } = await json<{ plan: Plan }>(await app.post('/plans', {
+    code: 'standard', name: 'Standard', currency: 'EUR',
+    baseAmountCents: over.base ?? 5000,
+    charges: [{ metricCode: 'api_calls', unitAmountCents: over.rate ?? 2 }],
+  }))
+  const { subscription } = await json<{ subscription: Sub }>(
+    await app.post('/subscriptions', { customerId: 'cus_1', planId: plan.id }),
+  )
+  return { plan, subscription }
+}
+
+const meter = (subscriptionId: string, quantity: number, transactionId: string) =>
+  app.post('/usage', { subscriptionId, metricCode: 'api_calls', quantity, transactionId })
+
+beforeAll(async () => { fb = await bootTestFoldBase() }, 30_000)
+afterAll(async () => { await fb.stop() })
+beforeEach(async () => {
+  orgId = newOrgId()
+  app = await makeTestApp(fb, orgId)
+  restoreOrg = arrange()
+})
+afterEach(() => restoreOrg())
+
+// ── the two gates every request passes ───────────────────────────────────────
+
+describe('a request needs an identity and an org', () => {
+  it('no token is 401', async () => {
+    expect((await app.unauth('/plans')).status).toBe(401)
+  })
+
+  it('no X-Org-Id is 400', async () => {
+    const res = await app.get('/plans', { org: null })
+    expect(res.status).toBe(400)
+    expect((await json<{ error: string }>(res)).error).toBe('org_required')
+  })
+
+  it('an org the caller is not a member of is 403', async () => {
+    expect((await app.get('/plans', { org: 'org-somebody-elses' })).status).toBe(403)
+  })
+})
+
+// ── what you can charge for ──────────────────────────────────────────────────
+
+describe('metrics and plans', () => {
+  it('a metric says how its readings combine', async () => {
+    const res = await app.post('/metrics', { code: 'seats', name: 'Seats', aggregation: 'max', unit: 'seat' })
+    expect(res.status).toBe(201)
+    expect((await json<{ metric: Metric }>(res)).metric).toMatchObject({ code: 'seats', aggregation: 'max' })
+  })
+
+  it('a plan cannot rate a metric that does not exist', async () => {
+    const res = await app.post('/plans', {
+      code: 'bad', name: 'Bad', currency: 'EUR',
+      charges: [{ metricCode: 'nothing_meters_this', unitAmountCents: 5 }],
+    })
+    // Otherwise it is a rate that silently never applies.
+    expect([400, 404, 409]).toContain(res.status)
+  })
+
+  it('a duplicate code is refused', async () => {
+    await app.post('/metrics', { code: 'dup', name: 'One', aggregation: 'count' })
+    expect((await app.post('/metrics', { code: 'dup', name: 'Two', aggregation: 'count' })).status).toBe(409)
+  })
+})
+
+// ── who is subscribed to what ────────────────────────────────────────────────
+
+describe('subscriptions', () => {
+  it('binds a resolved customer to a plan and snapshots the plan', async () => {
+    const { subscription } = await scaffold()
+    expect(subscription).toMatchObject({
+      customerId: 'cus_1', customerName: 'Acme GmbH',
+      planCode: 'standard', currency: 'EUR', status: 'active',
+    })
+    expect(subscription.currentPeriodEnd).toBeGreaterThan(subscription.currentPeriodStart)
+  })
+
+  it('a customer nobody has is refused', async () => {
+    await app.post('/metrics', { code: 'api_calls', name: 'API calls', aggregation: 'sum' })
+    const { plan } = await json<{ plan: Plan }>(await app.post('/plans', {
+      code: 'standard', name: 'Standard', currency: 'EUR', baseAmountCents: 1000,
+    }))
+    expect((await app.post('/subscriptions', { customerId: 'cus_ghost', planId: plan.id })).status).toBe(404)
+  })
+})
+
+// ── metering ─────────────────────────────────────────────────────────────────
+//
+// Usage is append-only and idempotent per transaction id. There is no live
+// counter and no single writer, which is what lets meters be written from
+// anywhere — and what makes a resend a no-op instead of a double charge.
+
+describe('usage', () => {
+  it('the same transaction id counts once', async () => {
+    const { subscription } = await scaffold()
+    await meter(subscription.id, 100, 'tx-1')
+    await meter(subscription.id, 100, 'tx-1')
+
+    const { rating } = await json<{ rating: Rating }>(await app.get(`/subscriptions/${subscription.id}/rating`))
+    // 5000 base + 100 calls × 2 = 5200, not 5400.
+    expect(rating.totalCents).toBe(5200)
+  })
+
+  it('aggregation decides what the number means', async () => {
+    const { subscription } = await scaffold({ agg: 'max', base: 0, rate: 100 })
+    await meter(subscription.id, 3, 'tx-a')
+    await meter(subscription.id, 7, 'tx-b')
+    await meter(subscription.id, 5, 'tx-c')
+
+    // max: the high-water mark, not the total.
+    const { rating } = await json<{ rating: Rating }>(await app.get(`/subscriptions/${subscription.id}/rating`))
+    expect(rating.lines[0]!.quantity).toBe(7)
+    expect(rating.totalCents).toBe(700)
+  })
+
+  it('usage against a metric this org has never defined is refused', async () => {
+    const { subscription } = await scaffold()
+    const res = await app.post('/usage', {
+      subscriptionId: subscription.id, metricCode: 'not_a_metric', quantity: 1, transactionId: 'tx-x',
+    })
+    expect(res.status).toBe(400)
+    expect((await json<{ error: string }>(res)).error).toBe('unknown_metric')
+  })
+
+  it('usage on a canceled subscription is refused', async () => {
+    const { subscription } = await scaffold()
+    await app.post(`/subscriptions/${subscription.id}/cancel`, {})
+    const res = await meter(subscription.id, 1, 'tx-late')
+    expect(res.status).toBe(409)
+  })
+})
+
+// ── rating, before anyone commits to it ──────────────────────────────────────
+
+describe('rating', () => {
+  it('is the base plus each meter at the plan rate, and writes nothing', async () => {
+    const { subscription } = await scaffold({ base: 5000, rate: 2 })
+    await meter(subscription.id, 250, 'tx-1')
+
+    const { rating } = await json<{ rating: Rating }>(await app.get(`/subscriptions/${subscription.id}/rating`))
+    expect(rating.baseAmountCents).toBe(5000)
+    expect(rating.lines[0]).toMatchObject({ metricCode: 'api_calls', quantity: 250, amountCents: 500 })
+    expect(rating.totalCents).toBe(5500)
+
+    // Rating is a question, not an act.
+    expect(invoicesRaised).toHaveLength(0)
+  })
+})
+
+// ── closing a period ─────────────────────────────────────────────────────────
+//
+// The close marker is the thing under test: one invoice per subscription-period,
+// however many times the close is run.
+
+describe('period close', () => {
+  it('rates the period and raises one invoice', async () => {
+    const { subscription } = await scaffold()
+    await meter(subscription.id, 100, 'tx-1')
+
+    const res = await app.post('/close', { subscriptionId: subscription.id, force: true })
+    expect(res.status).toBe(200)
+    const { report } = await json<CloseReport>(res)
+    expect(report.closed).toHaveLength(1)
+    expect(report.closed[0]!.totalCents).toBe(5200)
+    expect(invoicesRaised).toHaveLength(1)
+    expect(invoicesRaised[0]).toMatchObject({ customerId: 'cus_1', currency: 'EUR' })
+  })
+
+  it('forcing a period that has not ended invoices it but does not advance it', async () => {
+    const { subscription } = await scaffold()
+    await meter(subscription.id, 100, 'tx-1')
+    await app.post('/close', { subscriptionId: subscription.id, force: true })
+
+    // The period is still open: rolling it here would jump a month every time
+    // somebody forced a close, and force exists for corrections and tests.
+    const after = await json<{ subscription: Sub }>(await app.get(`/subscriptions/${subscription.id}`))
+    expect(after.subscription.currentPeriodStart).toBe(subscription.currentPeriodStart)
+    expect(after.subscription.currentPeriodEnd).toBe(subscription.currentPeriodEnd)
+  })
+
+  it('forcing it again finds the marker and does not invoice twice', async () => {
+    const { subscription } = await scaffold()
+    await meter(subscription.id, 100, 'tx-1')
+    await app.post('/close', { subscriptionId: subscription.id, force: true })
+
+    const again = await json<CloseReport>(await app.post('/close', { subscriptionId: subscription.id, force: true }))
+    expect(again.report.closed).toHaveLength(0)
+    expect(again.report.skipped[0]).toMatchObject({ reason: 'already_closed' })
+    expect(invoicesRaised).toHaveLength(1)
+  })
+
+  it('a period that rates to nothing is closed without an invoice', async () => {
+    const { subscription } = await scaffold({ base: 0, rate: 2 })
+    const { report } = await json<CloseReport>(await app.post('/close', { subscriptionId: subscription.id, force: true }))
+    expect(report.closed).toHaveLength(1)
+    expect(report.closed[0]!.invoiceNumber).toBeNull()
+    expect(invoicesRaised).toHaveLength(0)
+  })
+
+  it('a canceled subscription is skipped, and says why', async () => {
+    const { subscription } = await scaffold()
+    await app.post(`/subscriptions/${subscription.id}/cancel`, {})
+
+    const { report } = await json<CloseReport>(await app.post('/close', { subscriptionId: subscription.id, force: true }))
+    expect(report.closed).toHaveLength(0)
+    expect(report.skipped[0]).toMatchObject({ status: 'skipped', reason: 'canceled' })
+    expect(invoicesRaised).toHaveLength(0)
+  })
+
+  it('reports that it ran without a lock', async () => {
+    const { subscription } = await scaffold()
+    const { report } = await json<CloseReport>(await app.post('/close', { subscriptionId: subscription.id, force: true }))
+    // No KV in these tests. The marker still makes it idempotent; the lock is a
+    // second guard, and the report is honest about not having had one.
+    expect(report.locked).toBe(false)
+  })
+})
+
+// ── org isolation ────────────────────────────────────────────────────────────
+
+describe('one organization, one book of business', () => {
+  it('plans do not leak between orgs', async () => {
+    const other = newOrgId()
+    restoreOrg()
+    restoreOrg = arrange({ [other]: 'owner' })
+
+    await scaffold()
+    const theirs = await json<{ plans: Plan[] }>(await app.get('/plans', { org: other }))
+    expect(theirs.plans).toHaveLength(0)
+  })
+
+  it('a plan created under a slug is found under the id', async () => {
+    restoreOrg()
+    restoreOrg = fakeOrgService({ [orgId]: 'owner' }, { acme: orgId }, { cus_1: CUSTOMER })
+
+    await app.post('/metrics', { code: 'm', name: 'M', aggregation: 'count' }, { org: 'acme' })
+    const byId = await json<{ metrics: Metric[] }>(await app.get('/metrics', { org: orgId }))
+    expect(byId.metrics).toHaveLength(1)
+  })
+})
+
+// ── where the routes live ────────────────────────────────────────────────────
+
+describe('mount paths', () => {
+  it('serves the same resource at the root and under the legacy /v1 prefix', async () => {
+    await scaffold()
+    const root = await app.get('/plans')
+    const legacy = await app.get('/v1/plans')
+    expect(root.status).toBe(200)
+    expect(await root.json()).toEqual(await legacy.json())
+  })
+
+  it('answers the manifest without a token', async () => {
+    const res = await app.app.fetch(new Request('http://localhost/.well-known/service'))
+    expect(res.status).toBe(200)
+    expect(await json<{ name: string; api_version: string }>(res)).toMatchObject({
+      name: 'billing', api_version: '1.0',
+    })
+  })
+})
