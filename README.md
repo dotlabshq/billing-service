@@ -67,6 +67,10 @@ membership is asked and it must name the org by its id.
 
 ## Who collects, and what a payment provider owns
 
+How a seller's backend uses this with customers-service and stripe-service end
+to end is written down as a contract in
+[stripe-service/docs/SELLING.md](../stripe-service/docs/SELLING.md).
+
 A subscription is always opened here first; a payment provider mirrors it and
 reports back, it never creates one.
 
