@@ -59,6 +59,23 @@ marker that cannot be found is a second invoice.
 
 The PDP answers with the scope it resolved, and that canonical id is what this
 service stores against.
+Resolution is `requireOrg` from `@baseworks/org/hono`, the same middleware the
+other services use. A service token (`type: service`) is a plane caller: no
+membership is asked and it must name the org by its id.
+
+## Who may do what
+
+| | viewer | member | admin / owner | service token |
+|---|---|---|---|---|
+| Read anything | ✓ | ✓ | ✓ | ✓ |
+| Subscribe, cancel, record usage | | ✓ | ✓ | ✓ |
+| Metrics and plans (create, change, archive) | | | ✓ | |
+| Close periods (`POST /close`) | | | ✓ | |
+
+The price list and turning a period into invoices are the seller's own
+decisions, taken by a person who administers the org. Subscribing and metering
+are the day-to-day writes an integration makes on the seller's behalf.
+Refused calls answer `403 forbidden`.
 
 ## Env
 

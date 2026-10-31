@@ -105,6 +105,7 @@ paths:
                 aggregation: { $ref: "#/components/schemas/Aggregation" }
                 unit: { type: string }
       responses:
+        "403": { description: "Not an org admin, or a service token — the price list and the close are an admin's" }
         "201":
           description: Created
           content:
@@ -129,12 +130,14 @@ paths:
       tags: [metrics]
       summary: Change a metric
       responses:
+        "403": { description: "Not an org admin, or a service token — the price list and the close are an admin's" }
         "200": { description: Changed }
         "404": { description: No such metric in this org }
     delete:
       tags: [metrics]
       summary: Archive a metric
       responses:
+        "403": { description: "Not an org admin, or a service token — the price list and the close are an admin's" }
         "204": { description: Archived }
         "404": { description: No such metric in this org }
 
@@ -177,6 +180,7 @@ paths:
                   type: array
                   items: { $ref: "#/components/schemas/Charge" }
       responses:
+        "403": { description: "Not an org admin, or a service token — the price list and the close are an admin's" }
         "201": { description: Created }
         "400": { description: Malformed body }
         "404": { description: A charge names a metric that does not exist }
@@ -199,12 +203,14 @@ paths:
         plan code and currency when it began, so a change here does not re-price
         it retroactively.
       responses:
+        "403": { description: "Not an org admin, or a service token — the price list and the close are an admin's" }
         "200": { description: Changed }
         "404": { description: No such plan in this org }
     delete:
       tags: [plans]
       summary: Archive a plan
       responses:
+        "403": { description: "Not an org admin, or a service token — the price list and the close are an admin's" }
         "204": { description: Archived }
         "404": { description: No such plan in this org }
 
@@ -242,6 +248,7 @@ paths:
                 customerId: { type: string }
                 planId: { type: string }
       responses:
+        "403": { description: "A viewer — this needs the member role (or a service token)" }
         "201": { description: Subscribed }
         "404": { description: customer_not_found, or no such plan }
 
@@ -263,6 +270,7 @@ paths:
       summary: Cancel
       description: A canceled subscription is skipped by a period close.
       responses:
+        "403": { description: "A viewer — this needs the member role (or a service token)" }
         "200": { description: Canceled }
         "404": { description: No such subscription in this org }
 
@@ -322,6 +330,7 @@ paths:
                 quantity: { type: number, minimum: 0 }
                 transactionId: { type: string }
       responses:
+        "403": { description: "A viewer — this needs the member role (or a service token)" }
         "201": { description: Recorded — or the reading this id already made }
         "400": { description: Malformed body }
         "404": { description: No such subscription, or no such metric }
@@ -353,6 +362,7 @@ paths:
                 asOf: { type: integer }
                 dueAt: { type: integer }
       responses:
+        "403": { description: "Not an org admin, or a service token — the price list and the close are an admin's" }
         "200":
           description: What was closed and what was skipped
           content:

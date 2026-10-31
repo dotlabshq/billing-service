@@ -83,6 +83,40 @@ describe('a request needs an identity and an org', () => {
   })
 })
 
+describe('who may do what', () => {
+  it('the price list and the close are an admin\'s, so a member is refused them', async () => {
+    restoreOrg(); restoreOrg = arrange({ [orgId]: 'member' })
+    const tries = [
+      await app.post('/metrics', { code: 'm', name: 'M', aggregation: 'sum' }),
+      await app.post('/plans', { code: 'p', name: 'P', currency: 'EUR' }),
+      await app.patch('/plans/p', { name: 'Q' }),
+      await app.del('/plans/p'),
+      await app.post('/close', {}),
+    ]
+    for (const res of tries) expect(res.status).toBe(403)
+  })
+
+  it('a service token may subscribe, cancel and meter, but not set prices or close', async () => {
+    const { plan } = await scaffold()
+    const token = makeServiceToken('stripe-service')
+    const res = await app.post('/subscriptions', { customerId: 'cus_1', planId: plan.id }, { token })
+    expect(res.status).toBe(201)
+    const { subscription } = await json<{ subscription: Sub }>(res)
+    expect((await app.post('/usage', { subscriptionId: subscription.id, metricCode: 'api_calls', quantity: 1, transactionId: 't1' }, { token })).status).toBe(201)
+    expect((await app.post(`/subscriptions/${subscription.id}/cancel`, {}, { token })).status).toBe(200)
+
+    expect((await app.post('/plans', { code: 'p', name: 'P', currency: 'EUR' }, { token })).status).toBe(403)
+    expect((await app.post('/close', {}, { token })).status).toBe(403)
+  })
+
+  it('a viewer reads but does not subscribe', async () => {
+    const { plan } = await scaffold()
+    restoreOrg(); restoreOrg = arrange({ [orgId]: 'viewer' })
+    expect((await app.get('/subscriptions')).status).toBe(200)
+    expect((await app.post('/subscriptions', { customerId: 'cus_1', planId: plan.id })).status).toBe(403)
+  })
+})
+
 // ── what you can charge for ──────────────────────────────────────────────────
 
 describe('metrics and plans', () => {
