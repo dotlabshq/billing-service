@@ -41,10 +41,12 @@ Money is **integer cents** everywhere.
 | `GET/PATCH/DELETE` | `/metrics/:ref` | one metric |
 | `GET/POST` | `/plans` | list / create |
 | `GET/PATCH/DELETE` | `/plans/:ref` | one plan |
-| `GET` | `/subscriptions` | list (`?status`) |
+| `GET` | `/subscriptions` | list (`?status`, `?customer=<id / short id / external id>`) |
 | `GET` | `/subscriptions/:ref` | one subscription |
-| `POST` | `/subscriptions` | subscribe a customer to a plan (resolves the customer) |
-| `POST` | `/subscriptions/:ref/cancel` | cancel |
+| `POST` | `/subscriptions` | subscribe a customer to a plan (`collection: invoice \| provider`); one live subscription per customer |
+| `POST` | `/subscriptions/:ref/plan` | move an invoice-collected subscription to another plan |
+| `POST` | `/subscriptions/:ref/cancel` | cancel (a provider-linked one ends at the provider) |
+| `PUT` | `/subscriptions/:ref/provider` | a payment provider reports its state (service token only; idempotent) |
 | `GET` | `/subscriptions/:ref/rating` | rate the period (`?period`) — base + usage, no invoice |
 | `GET` | `/usage` | list usage (`?subscription`, `?period`) |
 | `POST` | `/usage` | record a usage event (idempotent by `transactionId`) |
@@ -62,6 +64,26 @@ service stores against.
 Resolution is `requireOrg` from `@baseworks/org/hono`, the same middleware the
 other services use. A service token (`type: service`) is a plane caller: no
 membership is asked and it must name the org by its id.
+
+## Who collects, and what a payment provider owns
+
+A subscription is always opened here first; a payment provider mirrors it and
+reports back, it never creates one.
+
+- `collection: invoice` (default) — active at once, billed by `POST /close`.
+- `collection: provider` — a paid plan starts `incomplete`; stripe-service
+  opens the checkout for it and, on Stripe's webhooks, calls
+  `PUT /subscriptions/:ref/provider` with the whole current state (linked,
+  plan, period, cancel-at-period-end, `active` ⇄ `past_due`, `canceled`).
+  Billing records only what differs. The close skips these
+  (`provider_collected`), and once linked their plan and end change at the
+  provider (`409 managed_by_provider` here).
+- One live (`incomplete | active | past_due`) subscription per customer
+  (`409 already_subscribed`, naming it). From an active free plan, a paid
+  provider-collected one may open beside it; the free one ends as `upgraded`
+  when the payment is reported.
+- What to do with a `past_due` customer is the seller's decision; billing only
+  reports the status.
 
 ## Who may do what
 
