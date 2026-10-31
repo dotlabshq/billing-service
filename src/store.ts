@@ -177,7 +177,7 @@ export function createStore(fb: FoldBase) {
     }
     return null
   }
-  async function listSubscriptions(orgId: string, opts: { status?: string } = {}): Promise<Subscription[]> {
+  async function listSubscriptions(orgId: string, opts: { status?: string; customerId?: string } = {}): Promise<Subscription[]> {
     const rows = await listSubscriptionRows(orgId, opts)
     return rows.slice(0, 500).map(toSubscription)
   }
@@ -232,9 +232,18 @@ export function createStore(fb: FoldBase) {
     }, { actor })
     return (await getSubscription(orgId, id))!
   }
+  /** A subscription whose plan and end belong to the payment provider that collects it. */
+  const managedByProvider = (r: SubscriptionRow): boolean => !!r.provider_ref
+  const providerManaged = (r: SubscriptionRow) => new StoreError(409, 'managed_by_provider',
+    `Collected by ${r.provider}: change or end it through the provider, which reports back here`)
+
   async function cancelSubscription(orgId: string, ref: string, reason: string, actor: string): Promise<Subscription> {
     const row = await subRowByRef(orgId, ref); if (!row) throw new StoreError(404, 'not_found')
     if (statusOf(row) === 'canceled') throw new StoreError(409, 'already_canceled', 'Subscription is already canceled')
+    // Ending it here while the provider keeps charging would be a customer
+    // billed for nothing. An attempt the provider never linked has nobody
+    // charging it and may be ended here (an abandoned or expired checkout).
+    if (managedByProvider(row)) throw providerManaged(row)
     const { subscriptions, version } = scoped(orgId)
     await subscriptions.emit(row.id, await version(row.id), 'SubscriptionCanceled', { reason, at: Date.now() }, { actor })
     return (await getSubscription(orgId, row.id))!
@@ -376,6 +385,32 @@ export function createStore(fb: FoldBase) {
     return { subscription: (await getSubscription(orgId, row.id))!, changed }
   }
 
+  /**
+   * Move an invoice-collected subscription to another plan. From the next
+   * close on, the period is rated at the new plan. A provider-collected one
+   * changes plan at the provider (which prorates and charges), never here —
+   * otherwise a free subscription could be "changed" to a paid plan unpaid.
+   */
+  async function changePlan(orgId: string, ref: string, planRef: string, actor: string): Promise<Subscription> {
+    const row = await subRowByRef(orgId, ref); if (!row) throw new StoreError(404, 'not_found')
+    if (statusOf(row) === 'canceled') throw new StoreError(409, 'already_canceled', 'Subscription is canceled')
+    if ((row.collection ?? 'invoice') === 'provider') {
+      if (managedByProvider(row)) throw providerManaged(row)
+      throw new StoreError(409, 'managed_by_provider', 'A provider collects this subscription: open the paid plan through the provider instead')
+    }
+    const plan = await getPlan(orgId, planRef)
+    if (!plan) throw new StoreError(404, 'plan_not_found', `Plan not found: ${planRef}`)
+    if (plan.id === row.plan_id) return toSubscription(row)
+    const { subscriptions, version } = scoped(orgId)
+    await subscriptions.emit(row.id, await version(row.id), 'SubscriptionPlanChanged', {
+      planId: plan.id, planCode: plan.code, currency: plan.currency, at: Date.now(),
+    }, { actor }).catch((e: unknown) => {
+      if (e instanceof FoldBaseError && e.status === 409) throw new StoreError(409, 'conflict', 'Subscription changed concurrently — retry')
+      throw e
+    })
+    return (await getSubscription(orgId, row.id))!
+  }
+
   // ── period close (ADR-011 §3) ─────────────────────────────────────────────--
   /** Deterministic per-(subscription, period) marker id → idempotent close. */
   function closeStreamId(subscriptionId: string, period: number): string {
@@ -387,9 +422,12 @@ export function createStore(fb: FoldBase) {
     return res.rows[0] ?? null
   }
   /** Filtered here rather than in the query: a NULL status is `active`. */
-  async function listSubscriptionRows(orgId: string, opts: { status?: string } = {}): Promise<SubscriptionRow[]> {
+  async function listSubscriptionRows(orgId: string, opts: { status?: string; customerId?: string } = {}): Promise<SubscriptionRow[]> {
     const { q } = scoped(orgId)
-    const res = await q.query<SubscriptionRow>('subscriptions', { sort: ['-created_at'], limit: 2000 })
+    const res = await q.query<SubscriptionRow>('subscriptions', {
+      ...(opts.customerId ? { where: { customer_id: { eq: opts.customerId } } } : {}),
+      sort: ['-created_at'], limit: 2000,
+    })
     return opts.status ? res.rows.filter((r) => statusOf(r) === opts.status) : res.rows
   }
   /** Close one subscription's current period: rate → invoice → marker → roll. Each
@@ -465,7 +503,7 @@ export function createStore(fb: FoldBase) {
   return {
     listMetrics, getMetric, createMetric, updateMetric, archiveMetric,
     listPlans, getPlan, createPlan, updatePlan, archivePlan,
-    listSubscriptions, getSubscription, createSubscription, cancelSubscription, reconcileProvider,
+    listSubscriptions, getSubscription, createSubscription, cancelSubscription, changePlan, reconcileProvider,
     recordUsage, listUsage, rateSubscriptionPeriod,
     closePeriods,
   }

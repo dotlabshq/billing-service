@@ -128,10 +128,15 @@ export class BillingClient {
   }
 
   // ── subscriptions ─────────────────────────────────────────────────────────--
-  async listSubscriptions(opts: { status?: string } = {}): Promise<Subscription[]> {
-    const q = opts.status ? `?status=${encodeURIComponent(opts.status)}` : ''
+  /** `customer` takes any customers-service reference: id, short id, or your own external id. */
+  async listSubscriptions(opts: { status?: string; customer?: string } = {}): Promise<Subscription[]> {
+    const p = new URLSearchParams()
+    if (opts.status) p.set('status', opts.status)
+    if (opts.customer) p.set('customer', opts.customer)
+    const q = p.size ? `?${p}` : ''
     return (await this.api<{ subscriptions: Subscription[] }>('GET', `/subscriptions${q}`)).subscriptions
   }
+
   async getSubscription(ref: string): Promise<Subscription> {
     return (await this.api<{ subscription: Subscription }>('GET', `/subscriptions/${ref}`)).subscription
   }
@@ -140,6 +145,10 @@ export class BillingClient {
   }
   async cancelSubscription(ref: string, reason?: string): Promise<Subscription> {
     return (await this.api<{ subscription: Subscription }>('POST', `/subscriptions/${ref}/cancel`, { reason: reason ?? '' })).subscription
+  }
+  /** Move an invoice-collected subscription to another plan (id / short id / code). */
+  async changeSubscriptionPlan(ref: string, planId: string): Promise<Subscription> {
+    return (await this.api<{ subscription: Subscription }>('POST', `/subscriptions/${ref}/plan`, { planId })).subscription
   }
   /**
    * Report a payment provider's current state of a subscription (service

@@ -220,6 +220,10 @@ paths:
       summary: List subscriptions
       parameters:
         - { name: status, in: query, schema: { type: string, enum: [incomplete, active, past_due, canceled] } }
+        - name: customer
+          in: query
+          description: One customer's subscriptions — any reference customers-service resolves (id, short id, or your own external id). Unknown is 404.
+          schema: { type: string }
       responses:
         "200":
           description: Subscriptions
@@ -297,6 +301,37 @@ paths:
         "403": { description: "A viewer — this needs the member role (or a service token)" }
         "200": { description: Canceled }
         "404": { description: No such subscription in this org }
+        "409":
+          description: |
+            already_canceled · managed_by_provider — a payment provider collects it
+            and has linked it: end it through the provider, which reports back. An
+            `incomplete` attempt the provider never linked may be ended here (an
+            abandoned or expired checkout — pass `reason: checkout_expired`).
+
+  /subscriptions/{ref}/plan:
+    parameters:
+      - { name: ref, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [subscriptions]
+      summary: Move an invoice-collected subscription to another plan
+      description: |
+        From the next close on, the period is rated at the new plan. The same
+        plan is a no-op. A provider-collected subscription changes plan at the
+        provider, which prorates and charges — never here.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [planId]
+              properties:
+                planId: { type: string, description: Plan id, short id or code }
+      responses:
+        "200": { description: Changed }
+        "403": { description: "A viewer — this needs the member role (or a service token)" }
+        "404": { description: No such subscription, or plan_not_found }
+        "409": { description: "already_canceled · managed_by_provider · conflict (retry)" }
 
   /subscriptions/{ref}/provider:
     put:

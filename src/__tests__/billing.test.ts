@@ -32,7 +32,9 @@ const OTHER = { id: 'cus_2', name: 'Globex' }
 const json = <T>(res: Response) => res.json() as Promise<T>
 
 const arrange = (extra: Record<string, string> = {}) =>
-  fakeOrgService({ [orgId]: 'owner', ...extra }, {}, { cus_1: CUSTOMER, cus_2: OTHER })
+  // `acme-in-our-app` is how an integration names cus_1: its own external id,
+  // which customers-service resolves like any other reference.
+  fakeOrgService({ [orgId]: 'owner', ...extra }, {}, { cus_1: CUSTOMER, cus_2: OTHER, 'acme-in-our-app': CUSTOMER })
 
 /** A meter, a plan that rates it, and a customer subscribed to that plan. */
 async function scaffold(over: { base?: number; rate?: number; agg?: string } = {}) {
@@ -332,6 +334,61 @@ describe('one live subscription per customer', () => {
     await plan('team', 4900)
     await sub(subscribe(pro.id))
     expect((await subscribe((await json<{ plan: Plan }>(await app.get('/plans/team'))).plan.id, 'provider')).status).toBe(409)
+  })
+})
+
+describe('changing plan, and asking what a customer is on', () => {
+  const svc = { token: makeServiceToken('stripe-service') }
+  const plan = async (code: string, base: number) =>
+    (await json<{ plan: Plan }>(await app.post('/plans', { code, name: code, currency: 'EUR', baseAmountCents: base }))).plan
+  const sub = async (res: Response | Promise<Response>) => (await json<{ subscription: Sub }>(await res)).subscription
+
+  it('an invoice-collected subscription moves to another plan by id or code', async () => {
+    const pro = await plan('pro', 1900)
+    const team = await plan('team', 4900)
+    const s1 = await sub(app.post('/subscriptions', { customerId: 'cus_1', planId: pro.id }))
+    const moved = await sub(app.post(`/subscriptions/${s1.id}/plan`, { planId: 'team' }))
+    expect(moved).toMatchObject({ planId: team.id, planCode: 'team', status: 'active' })
+  })
+
+  it('a provider-collected subscription changes plan and ends at the provider, never here', async () => {
+    const pro = await plan('pro', 1900)
+    await plan('team', 4900)
+    const s1 = await sub(app.post('/subscriptions', { customerId: 'cus_1', planId: pro.id, collection: 'provider' }))
+    await app.put(`/subscriptions/${s1.id}/provider`, {
+      provider: 'stripe', providerRef: 'sub_1', status: 'active', planCode: 'pro',
+      currentPeriodStart: 1, currentPeriodEnd: 2, cancelAtPeriodEnd: false,
+    }, svc)
+    for (const res of [await app.post(`/subscriptions/${s1.id}/plan`, { planId: 'team' }), await app.post(`/subscriptions/${s1.id}/cancel`, {})]) {
+      expect(res.status).toBe(409)
+      expect((await json<{ error: string }>(res)).error).toBe('managed_by_provider')
+    }
+  })
+
+  it('a free plan a provider would collect cannot be "changed" to a paid one unpaid', async () => {
+    const hobby = await plan('hobby', 0)
+    await plan('pro', 1900)
+    const free = await sub(app.post('/subscriptions', { customerId: 'cus_1', planId: hobby.id, collection: 'provider' }))
+    expect((await app.post(`/subscriptions/${free.id}/plan`, { planId: 'pro' })).status).toBe(409)
+  })
+
+  it('an attempt nobody is charging yet may be ended here, as an expired checkout is', async () => {
+    const pro = await plan('pro', 1900)
+    const attempt = await sub(app.post('/subscriptions', { customerId: 'cus_1', planId: pro.id, collection: 'provider' }))
+    const ended = await sub(app.post(`/subscriptions/${attempt.id}/cancel`, { reason: 'checkout_expired' }))
+    expect(ended).toMatchObject({ status: 'canceled', endedReason: 'checkout_expired' })
+  })
+
+  it('lists one customer\'s subscriptions by the id the integration already has', async () => {
+    const pro = await plan('pro', 1900)
+    const mine = await sub(app.post('/subscriptions', { customerId: 'cus_1', planId: pro.id }))
+    await app.post('/subscriptions', { customerId: 'cus_2', planId: pro.id })
+    const { subscriptions } = await json<{ subscriptions: Sub[] }>(await app.get('/subscriptions?customer=acme-in-our-app'))
+    expect(subscriptions.map((x) => x.id)).toEqual([mine.id])
+  })
+
+  it('asking about a customer nobody has is 404, not an empty list', async () => {
+    expect((await app.get('/subscriptions?customer=ghost')).status).toBe(404)
   })
 })
 

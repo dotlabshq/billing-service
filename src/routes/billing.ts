@@ -18,6 +18,7 @@ const CreatePlan = z.object({ code: z.string().min(1), name: z.string().min(1), 
 const UpdatePlan = z.object({ name: z.string().min(1).optional(), baseAmountCents: z.number().int().min(0).optional(), charges: z.array(ChargeSchema).optional() }).refine((d) => Object.keys(d).length > 0, { message: 'Provide a field' })
 const CreateSub = z.object({ customerId: z.string().min(1), planId: z.string().min(1), collection: z.enum(['invoice', 'provider']).optional() })
 const CancelSub = z.object({ reason: z.string().optional() })
+const ChangePlan = z.object({ planId: z.string().min(1) })
 const ProviderState = z.object({
   provider: z.string().min(1),
   providerRef: z.string().min(1),
@@ -128,7 +129,12 @@ export function billingRouter(store: Store, orgBaseUrl: string, customersBaseUrl
   // subscriptions
   app.get('/subscriptions', async (c) => {
     const status = c.req.query('status')
-    return c.json({ subscriptions: await store.listSubscriptions(orgOf(c), status ? { status } : {}) })
+    // `customer` is any reference customers-service resolves — id, short id or
+    // the caller's own external id — so an integration asks "what is my
+    // customer on" with the id it already has.
+    const customerRef = c.req.query('customer')
+    const customerId = customerRef ? (await resolveCustomer(orgOf(c), bearerOf(c), customerRef).catch(fail)).id : undefined
+    return c.json({ subscriptions: await store.listSubscriptions(orgOf(c), { ...(status ? { status } : {}), ...(customerId ? { customerId } : {}) }) })
   })
   app.get('/subscriptions/:ref', async (c) => {
     const subscription = await store.getSubscription(orgOf(c), c.req.param('ref'))
@@ -145,6 +151,10 @@ export function billingRouter(store: Store, orgBaseUrl: string, customersBaseUrl
     return c.json({ subscription })
   })
 
+  app.post('/subscriptions/:ref/plan', writer, zValidator('json', ChangePlan), async (c) => {
+    const subscription = await store.changePlan(orgOf(c), c.req.param('ref'), c.req.valid('json').planId, actorOf(c)).catch(fail)
+    return c.json({ subscription })
+  })
   app.put('/subscriptions/:ref/provider', providerOnly, zValidator('json', ProviderState), async (c) => {
     const body = c.req.valid('json')
     const r = await store.reconcileProvider(orgOf(c), c.req.param('ref'), {
