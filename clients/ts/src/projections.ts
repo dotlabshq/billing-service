@@ -49,7 +49,10 @@ export const readSubscriptions = defineProjection('subscriptions', SubscriptionE
     plan_id: e.planId,
     plan_code: e.planCode,
     currency: e.currency,
-    status: 'active',
+    // NULL on events written before these fields existed; the service reads
+    // NULL as `active` / `invoice`.
+    status: e.status,
+    collection: e.collection,
     current_period_start: e.currentPeriodStart,
     current_period_end: e.currentPeriodEnd,
     started_at: e.startedAt,

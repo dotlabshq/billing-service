@@ -4,7 +4,7 @@ import { MetricEvents, PlanEvents, SubscriptionEvents, UsageEvents, CloseEvents 
 import type {
   Metric, MetricRow, CreateMetricInput, UpdateMetricInput,
   Plan, PlanRow, Charge, CreatePlanInput, UpdatePlanInput,
-  Subscription, SubscriptionRow,
+  Subscription, SubscriptionRow, SubscriptionStatus, Collection,
   Usage, UsageRow, RecordUsageInput, PeriodRating, RatedLine, Aggregation,
   CloseRow, CloseResult, ClosePeriodsInput,
 } from '@baseworks/billing'
@@ -153,9 +153,16 @@ export function createStore(fb: FoldBase) {
   }
 
   // ── subscriptions ─────────────────────────────────────────────────────────--
+  // A row folded from an event that predates `status` has NULL there, and was
+  // an active subscription when it was written. Statuses are compared through
+  // this, never on the raw column, so those rows are not lost to a filter.
+  const statusOf = (r: SubscriptionRow): SubscriptionStatus => r.status ?? 'active'
+  /** A plan with nothing to charge: no base fee, no metered charge. */
+  const isFree = (p: Plan): boolean => p.baseAmountCents === 0 && p.charges.length === 0
   const toSubscription = (r: SubscriptionRow): Subscription => ({
     id: r.id, shortId: r.short_id, customerId: r.customer_id, customerName: orNull(r.customer_name),
-    planId: r.plan_id, planCode: r.plan_code, currency: r.currency, status: r.status,
+    planId: r.plan_id, planCode: r.plan_code, currency: r.currency,
+    status: statusOf(r), collection: r.collection ?? 'invoice',
     currentPeriodStart: r.current_period_start, currentPeriodEnd: r.current_period_end,
     startedAt: r.started_at, createdAt: r.created_at, updatedAt: r.updated_at,
   })
@@ -168,18 +175,21 @@ export function createStore(fb: FoldBase) {
     return null
   }
   async function listSubscriptions(orgId: string, opts: { status?: string } = {}): Promise<Subscription[]> {
-    const { q } = scoped(orgId)
-    const where = opts.status ? { status: { eq: opts.status } } : undefined
-    const res = await q.query<SubscriptionRow>('subscriptions', { ...(where ? { where } : {}), sort: ['-created_at'], limit: 500 })
-    return res.rows.map(toSubscription)
+    const rows = await listSubscriptionRows(orgId, opts)
+    return rows.slice(0, 500).map(toSubscription)
   }
   async function getSubscription(orgId: string, ref: string): Promise<Subscription | null> {
     const r = await subRowByRef(orgId, ref); return r ? toSubscription(r) : null
   }
   /** Create with a pre-resolved customer (via customers-service) + a plan ref. */
-  async function createSubscription(orgId: string, input: { customerId: string; customerName: string; planRef: string }, actor: string): Promise<Subscription> {
+  async function createSubscription(orgId: string, input: { customerId: string; customerName: string; planRef: string; collection?: Collection }, actor: string): Promise<Subscription> {
     const plan = await getPlan(orgId, input.planRef)
     if (!plan) throw new StoreError(404, 'plan_not_found', `Plan not found: ${input.planRef}`)
+    const collection = input.collection ?? 'invoice'
+    // Nothing to collect means nothing to wait for: a free plan is active
+    // whoever would have collected. A paid plan a provider collects waits for
+    // the provider to report the first payment.
+    const status = collection === 'provider' && !isFree(plan) ? 'incomplete' : 'active'
     const { subscriptions } = scoped(orgId)
     const id = SubscriptionEvents.newId()
     const now = Date.now()
@@ -187,13 +197,13 @@ export function createStore(fb: FoldBase) {
       customerId: input.customerId, customerName: input.customerName,
       planId: plan.id, planCode: plan.code, currency: plan.currency,
       currentPeriodStart: now, currentPeriodEnd: addMonth(now), startedAt: now,
-      shortId: generateShortId(), at: now,
+      shortId: generateShortId(), status, collection, at: now,
     }, { actor })
     return (await getSubscription(orgId, id))!
   }
   async function cancelSubscription(orgId: string, ref: string, reason: string, actor: string): Promise<Subscription> {
     const row = await subRowByRef(orgId, ref); if (!row) throw new StoreError(404, 'not_found')
-    if (row.status === 'canceled') throw new StoreError(409, 'already_canceled', 'Subscription is already canceled')
+    if (statusOf(row) === 'canceled') throw new StoreError(409, 'already_canceled', 'Subscription is already canceled')
     const { subscriptions, version } = scoped(orgId)
     await subscriptions.emit(row.id, await version(row.id), 'SubscriptionCanceled', { reason, at: Date.now() }, { actor })
     return (await getSubscription(orgId, row.id))!
@@ -217,7 +227,7 @@ export function createStore(fb: FoldBase) {
   async function recordUsage(orgId: string, input: RecordUsageInput, actor: string): Promise<Usage> {
     const sub = await subRowByRef(orgId, input.subscriptionId)
     if (!sub) throw new StoreError(404, 'subscription_not_found', `Subscription not found: ${input.subscriptionId}`)
-    if (sub.status === 'canceled') throw new StoreError(409, 'subscription_canceled', 'Cannot record usage on a canceled subscription')
+    if (statusOf(sub) === 'canceled') throw new StoreError(409, 'subscription_canceled', 'Cannot record usage on a canceled subscription')
     const metric = await getMetric(orgId, input.metricCode)
     if (!metric) throw new StoreError(400, 'unknown_metric', `Unknown metric '${input.metricCode}'`)
     if (!Number.isFinite(input.quantity) || input.quantity < 0) throw new StoreError(400, 'bad_quantity', 'quantity must be a non-negative number')
@@ -284,12 +294,11 @@ export function createStore(fb: FoldBase) {
     const res = await q.query<CloseRow>('closes', { where: { id: { eq: id } }, limit: 1 })
     return res.rows[0] ?? null
   }
+  /** Filtered here rather than in the query: a NULL status is `active`. */
   async function listSubscriptionRows(orgId: string, opts: { status?: string } = {}): Promise<SubscriptionRow[]> {
     const { q } = scoped(orgId)
-    const res = opts.status
-      ? await q.query<SubscriptionRow>('subscriptions', { where: { status: { eq: opts.status } }, sort: ['-created_at'], limit: 2000 })
-      : await q.query<SubscriptionRow>('subscriptions', { sort: ['-created_at'], limit: 2000 })
-    return res.rows
+    const res = await q.query<SubscriptionRow>('subscriptions', { sort: ['-created_at'], limit: 2000 })
+    return opts.status ? res.rows.filter((r) => statusOf(r) === opts.status) : res.rows
   }
   /** Close one subscription's current period: rate → invoice → marker → roll. Each
    *  step is guarded so a re-run (or a resumed crash) converges to one invoice. */
@@ -327,7 +336,7 @@ export function createStore(fb: FoldBase) {
     // advance, so a repeat force hits the existing marker and skips (no second invoice,
     // no double month-jump). A naturally-due period (end ≤ now) still rolls, and the
     // resumable-crash case (marker committed, roll didn't) re-rolls on the next run.
-    if (sub.current_period_end <= opts.asOf && sub.current_period_start === period && sub.status === 'active') {
+    if (sub.current_period_end <= opts.asOf && sub.current_period_start === period && statusOf(sub) === 'active') {
       try {
         await subscriptions.emit(sub.id, await version(sub.id), 'SubscriptionPeriodRolled', { currentPeriodStart: sub.current_period_end, currentPeriodEnd: addMonth(sub.current_period_end), at: Date.now() }, { actor })
       } catch (e) {
@@ -349,7 +358,7 @@ export function createStore(fb: FoldBase) {
     }
     const closed: CloseResult[] = []; const skipped: CloseResult[] = []
     for (const sub of subs) {
-      if (sub.status !== 'active') { skipped.push({ subscriptionId: sub.id, subscriptionShortId: sub.short_id, period: sub.current_period_start, invoiceId: null, invoiceNumber: null, totalCents: 0, currency: sub.currency, status: 'skipped', reason: 'canceled' }); continue }
+      if (statusOf(sub) !== 'active') { skipped.push({ subscriptionId: sub.id, subscriptionShortId: sub.short_id, period: sub.current_period_start, invoiceId: null, invoiceNumber: null, totalCents: 0, currency: sub.currency, status: 'skipped', reason: statusOf(sub) }); continue }
       const due = opts.force || sub.current_period_end <= asOf
       if (!due) { skipped.push({ subscriptionId: sub.id, subscriptionShortId: sub.short_id, period: sub.current_period_start, invoiceId: null, invoiceNumber: null, totalCents: 0, currency: sub.currency, status: 'skipped', reason: 'not_due' }); continue }
       const r = await closeOne(orgId, sub, { asOf, ...(opts.dueAt !== undefined ? { dueAt: opts.dueAt } : {}) }, actor, invoicer)

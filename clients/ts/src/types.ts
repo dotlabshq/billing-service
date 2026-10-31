@@ -1,5 +1,5 @@
-import type { Aggregation, Interval, SubscriptionStatus } from './events.js'
-export type { Aggregation, Interval, SubscriptionStatus } from './events.js'
+import type { Aggregation, Interval, SubscriptionStatus, Collection } from './events.js'
+export type { Aggregation, Interval, SubscriptionStatus, Collection } from './events.js'
 
 // ── read-model rows (snake_case) ──────────────────────────────────────────────
 
@@ -95,7 +95,10 @@ export interface SubscriptionRow {
   plan_id: string
   plan_code: string
   currency: string
-  status: SubscriptionStatus
+  /** NULL on rows folded from events that predate it — read as `active`. */
+  status: SubscriptionStatus | null
+  /** NULL on rows folded from events that predate it — read as `invoice`. */
+  collection: Collection | null
   current_period_start: number
   current_period_end: number
   started_at: number
@@ -112,6 +115,7 @@ export interface Subscription {
   planCode: string
   currency: string
   status: SubscriptionStatus
+  collection: Collection
   currentPeriodStart: number
   currentPeriodEnd: number
   startedAt: number
@@ -124,6 +128,13 @@ export interface CreateSubscriptionInput {
   customerId: string
   /** Plan ref (id / short_id / code). */
   planId: string
+  /**
+   * Who collects: `invoice` (default) — this service, at period close; the
+   * subscription is `active` at once. `provider` — a payment provider; a paid
+   * plan starts `incomplete` until the provider reports the first payment.
+   * A free plan is `active` either way.
+   */
+  collection?: Collection
 }
 
 // ── usage (metering) ──────────────────────────────────────────────────────────

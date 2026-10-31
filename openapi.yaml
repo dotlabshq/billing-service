@@ -219,7 +219,7 @@ paths:
       tags: [subscriptions]
       summary: List subscriptions
       parameters:
-        - { name: status, in: query, schema: { type: string, enum: [active, canceled] } }
+        - { name: status, in: query, schema: { type: string, enum: [incomplete, active, past_due, canceled] } }
       responses:
         "200":
           description: Subscriptions
@@ -247,6 +247,14 @@ paths:
               properties:
                 customerId: { type: string }
                 planId: { type: string }
+                collection:
+                  type: string
+                  enum: [invoice, provider]
+                  default: invoice
+                  description: |
+                    `invoice` — active at once, billed at period close. `provider` —
+                    a paid plan starts `incomplete` until the provider reports the
+                    first payment. A free plan is `active` either way.
       responses:
         "403": { description: "A viewer — this needs the member role (or a service token)" }
         "201": { description: Subscribed }
@@ -439,7 +447,18 @@ components:
           type: string
           description: Snapshotted when the subscription began.
         currency: { type: string }
-        status: { type: string, enum: [active, canceled] }
+        status:
+          type: string
+          enum: [incomplete, active, past_due, canceled]
+          description: |
+            `incomplete` — a paid plan a provider collects, not paid yet.
+            `past_due` — the provider could not collect a renewal and is retrying.
+        collection:
+          type: string
+          enum: [invoice, provider]
+          description: |
+            Who collects: `invoice` — this service, at period close; `provider` —
+            a payment provider (stripe-service), which reports back.
         currentPeriodStart: { type: integer }
         currentPeriodEnd: { type: integer }
         createdAt: { type: integer }

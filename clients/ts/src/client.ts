@@ -6,7 +6,7 @@ import type {
 } from './types.js'
 
 export type {
-  Metric, Plan, Subscription, Charge, Aggregation, Interval, SubscriptionStatus,
+  Metric, Plan, Subscription, Charge, Aggregation, Interval, SubscriptionStatus, Collection,
   Usage, RatedLine, PeriodRating, CloseResult, CloseReport, ClosePeriodsInput,
   MetricRow, PlanRow, SubscriptionRow, UsageRow, CloseRow,
   CreateMetricInput, UpdateMetricInput, CreatePlanInput, UpdatePlanInput,

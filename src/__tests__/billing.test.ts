@@ -8,7 +8,7 @@ type Metric = { id: string; shortId: string; code: string; aggregation: string }
 type Plan = { id: string; shortId: string; code: string; currency: string; baseAmountCents: number }
 type Sub = {
   id: string; shortId: string; customerId: string; customerName: string | null
-  planCode: string; currency: string; status: string
+  planCode: string; currency: string; status: string; collection: string
   currentPeriodStart: number; currentPeriodEnd: number
 }
 type Rating = { totalCents: number; baseAmountCents: number; lines: { metricCode: string; quantity: number; amountCents: number }[] }
@@ -159,6 +159,37 @@ describe('subscriptions', () => {
       code: 'standard', name: 'Standard', currency: 'EUR', baseAmountCents: 1000,
     }))
     expect((await app.post('/subscriptions', { customerId: 'cus_ghost', planId: plan.id })).status).toBe(404)
+  })
+})
+
+describe('who collects the money', () => {
+  const plan = async (code: string, base: number) =>
+    (await json<{ plan: Plan }>(await app.post('/plans', { code, name: code, currency: 'EUR', baseAmountCents: base }))).plan
+  const subscribe = async (planId: string, collection?: string) =>
+    json<{ subscription: Sub }>(await app.post('/subscriptions', { customerId: 'cus_1', planId, ...(collection ? { collection } : {}) }))
+
+  it('by default this service does, at period close, so the subscription is active at once', async () => {
+    const { subscription } = await subscribe((await plan('pro', 1900)).id)
+    expect(subscription).toMatchObject({ status: 'active', collection: 'invoice' })
+  })
+
+  it('a paid plan a provider collects waits, incomplete, for the first payment', async () => {
+    const { subscription } = await subscribe((await plan('pro', 1900)).id, 'provider')
+    expect(subscription).toMatchObject({ status: 'incomplete', collection: 'provider' })
+  })
+
+  it('a free plan has nothing to wait for, whoever would collect', async () => {
+    const { subscription } = await subscribe((await plan('hobby', 0)).id, 'provider')
+    expect(subscription.status).toBe('active')
+  })
+
+  it('an incomplete subscription is listed under its own status, and never closed', async () => {
+    const { subscription } = await subscribe((await plan('pro', 1900)).id, 'provider')
+    const listed = await json<{ subscriptions: Sub[] }>(await app.get('/subscriptions?status=incomplete'))
+    expect(listed.subscriptions.map((s) => s.id)).toEqual([subscription.id])
+    const { report } = await json<CloseReport>(await app.post('/close', { force: true }))
+    expect(report.closed).toHaveLength(0)
+    expect(invoicesRaised).toHaveLength(0)
   })
 })
 

@@ -16,7 +16,7 @@ const CreateMetric = z.object({ code: z.string().min(1), name: z.string().min(1)
 const UpdateMetric = z.object({ name: z.string().min(1).optional(), aggregation: Agg.optional(), unit: z.string().optional() }).refine((d) => Object.keys(d).length > 0, { message: 'Provide a field' })
 const CreatePlan = z.object({ code: z.string().min(1), name: z.string().min(1), currency: z.string().length(3), interval: z.enum(['monthly']).optional(), baseAmountCents: z.number().int().min(0).optional(), charges: z.array(ChargeSchema).optional() })
 const UpdatePlan = z.object({ name: z.string().min(1).optional(), baseAmountCents: z.number().int().min(0).optional(), charges: z.array(ChargeSchema).optional() }).refine((d) => Object.keys(d).length > 0, { message: 'Provide a field' })
-const CreateSub = z.object({ customerId: z.string().min(1), planId: z.string().min(1) })
+const CreateSub = z.object({ customerId: z.string().min(1), planId: z.string().min(1), collection: z.enum(['invoice', 'provider']).optional() })
 const CancelSub = z.object({ reason: z.string().optional() })
 const RecordUsage = z.object({
   subscriptionId: z.string().min(1),
@@ -121,7 +121,7 @@ export function billingRouter(store: Store, orgBaseUrl: string, customersBaseUrl
   app.post('/subscriptions', writer, zValidator('json', CreateSub), async (c) => {
     const body = c.req.valid('json')
     const customer = await resolveCustomer(orgOf(c), bearerOf(c), body.customerId).catch(fail)
-    const subscription = await store.createSubscription(orgOf(c), { customerId: customer.id, customerName: customer.name, planRef: body.planId }, actorOf(c)).catch(fail)
+    const subscription = await store.createSubscription(orgOf(c), { customerId: customer.id, customerName: customer.name, planRef: body.planId, ...(body.collection ? { collection: body.collection } : {}) }, actorOf(c)).catch(fail)
     return c.json({ subscription }, 201)
   })
   app.post('/subscriptions/:ref/cancel', writer, zValidator('json', CancelSub), async (c) => {

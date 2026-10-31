@@ -65,8 +65,19 @@ export const PlanEvents = defineAggregate('plan', {
 // A customer on a plan, billed each period. The current period bounds are carried
 // on the row so period-close (F4d) knows what to bill and can advance them.
 // `customerName` / `planCode` are snapshots for display (ADR-008: reference by id).
-export const SubscriptionStatus = z.enum(['active', 'canceled'])
+//
+// `incomplete` — opened for a plan a payment provider collects, not paid yet;
+// `past_due` — the provider could not collect a renewal and is retrying.
+// Both are set only by the provider path; an invoice-collected subscription is
+// `active` from the start and billed at period close.
+export const SubscriptionStatus = z.enum(['incomplete', 'active', 'past_due', 'canceled'])
 export type SubscriptionStatus = z.infer<typeof SubscriptionStatus>
+
+// Who collects the money: `invoice` — this service, at period close (the
+// default, and the only behaviour before payment providers); `provider` — a
+// payment provider (stripe-service) charges the customer and reports back.
+export const Collection = z.enum(['invoice', 'provider'])
+export type Collection = z.infer<typeof Collection>
 
 export const SubscriptionEvents = defineAggregate('subscription', {
   SubscriptionCreated: z.object({
@@ -79,6 +90,11 @@ export const SubscriptionEvents = defineAggregate('subscription', {
     currentPeriodEnd: z.number().int(),
     startedAt: z.number().int(),
     shortId: z.string().min(1),
+    // Required from now on, but absent on events written before payment
+    // providers existed; those fold to NULL and are read as `active` /
+    // `invoice`, which is what those subscriptions were.
+    status: z.enum(['incomplete', 'active']),
+    collection: Collection,
     at: z.number().int(),
   }),
   // Advance to the next period (period-close, F4d).
