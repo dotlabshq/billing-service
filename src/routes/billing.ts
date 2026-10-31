@@ -2,7 +2,7 @@ import { Hono } from 'hono'
 import { zValidator } from '@hono/zod-validator'
 import { z } from 'zod'
 import type { Redis } from 'ioredis'
-import { createOrgClient, OrgError } from '@baseworks/org'
+import { requireOrg } from '@baseworks/org/hono'
 import { createCustomersClient, CustomersError } from '@baseworks/customers'
 import { createInvoiceClient } from '@baseworks/invoice'
 import { requireAuth } from '../lib/auth.js'
@@ -49,27 +49,13 @@ function fail(err: unknown): never {
 export function billingRouter(store: Store, orgBaseUrl: string, customersBaseUrl: string, invoiceBaseUrl: string, kv: Redis | null) {
   const app = new Hono()
   app.use('*', requireAuth)
-  app.use('*', async (c, next) => {
-    // `X-Org-Id` may carry an id, a slug or a short id (ADR-042 §3), and the org
-    // id is also the storage tenant — so the header is resolved before anything
-    // is stored against it. Taken verbatim, `acme` and the org's real id would
-    // be two separate tenants for one organization, and which one you saw would
-    // depend on which client wrote last.
-    const orgRef = c.req.header('X-Org-Id')
-    if (!orgRef) return c.json({ error: 'org_required', message: 'Missing X-Org-Id — run `use <org>` first' }, 400)
-    const bearer = c.req.header('Authorization')!.slice(7)
-    const org = createOrgClient({ baseUrl: orgBaseUrl, token: bearer })
-    try {
-      const { role, via } = await org.effectiveRole(orgRef)
-      if (role === 'none') return c.json({ error: 'forbidden', message: 'Not a member of this org' }, 403)
-      c.set('orgId' as never, (via?.scope_id ?? orgRef) as never)
-      c.set('bearer' as never, bearer as never)
-    } catch (e) {
-      if (e instanceof OrgError && e.status === 404) return c.json({ error: 'org_not_found', message: 'Active org does not exist — run `use <org>`' }, 404)
-      return c.json({ error: 'authz_unavailable', message: (e as Error).message }, 502)
-    }
-    return next()
-  })
+  // Which org this request is for: `X-Org-Id` resolved through the PDP to the
+  // canonical id, membership checked, a narrowed token held to its org — the
+  // middleware every service in the realm uses (@baseworks/org/hono). It also
+  // lets a service token through as `orgRole: 'service'`, naming the org by id:
+  // stripe-service reconciles a Stripe subscription into this service that way.
+  // Billing has no sub-scopes, so the scope header is not read.
+  app.use('*', requireOrg({ baseUrl: orgBaseUrl, scope: false }))
   const orgOf = (c: { get: (k: string) => unknown }) => c.get('orgId') as string
   const bearerOf = (c: { get: (k: string) => unknown }) => c.get('bearer') as string
   const actorOf = (c: { get: (k: string) => unknown }) => (c.get('auth') as { userId: string }).userId

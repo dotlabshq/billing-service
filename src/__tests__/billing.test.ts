@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from 'vitest'
 import {
-  bootTestFoldBase, fakeOrgService, invoicesRaised, makeTestApp, newOrgId, type TestFoldBase,
+  bootTestFoldBase, fakeOrgService, invoicesRaised, makeServiceToken, makeTestApp, newOrgId, type TestFoldBase,
 } from './setup.js'
 
 type App = Awaited<ReturnType<typeof makeTestApp>>
@@ -72,6 +72,14 @@ describe('a request needs an identity and an org', () => {
 
   it('an org the caller is not a member of is 403', async () => {
     expect((await app.get('/plans', { org: 'org-somebody-elses' })).status).toBe(403)
+  })
+
+  it('a service token is a plane caller: no membership asked, the org named by its id', async () => {
+    await app.post('/plans', { code: 'standard', name: 'Standard', currency: 'EUR' })
+    // No role arranged for the service — the PDP is never asked about it.
+    const res = await app.get('/plans', { token: makeServiceToken('stripe-service') })
+    expect(res.status).toBe(200)
+    expect((await json<{ plans: Plan[] }>(res)).plans.map((p) => p.code)).toEqual(['standard'])
   })
 })
 
