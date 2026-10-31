@@ -118,4 +118,28 @@ describe('dtab billing close', () => {
     expect(b.subscriptionId).toBe('kg33px')
     expect(typeof b.dueAt).toBe('number'); expect(b.dueAt as number).toBeGreaterThan(Date.now())
   })
+  describe('subscriptions with a payment provider', () => {
+    it('create passes --collection and points at checkout when the subscription waits for payment', async () => {
+      const cap = mocks.mockPostCapture('/subscriptions', { subscription: { id: 'sub-9', shortId: 's9', customerId: 'c1', customerName: 'Acme', planCode: 'pro', status: 'incomplete', currency: 'USD', currentPeriodStart: 0, currentPeriodEnd: 0 } })
+      const r = await run(['billing', 'subscriptions', 'create', '--customer', 'c1', '--plan', 'pro', '--collection', 'provider'])
+      expect(r.exitCode).toBe(0)
+      expect(cap.body).toEqual({ customerId: 'c1', planId: 'pro', collection: 'provider' })
+      expect(r.stdout).toContain('stripe checkout --subscription s9')
+    })
+    it('refuses a collection that is neither', async () => {
+      const r = await run(['billing', 'subscriptions', 'create', '--customer', 'c1', '--plan', 'pro', '--collection', 'cash'])
+      expect(r.exitCode).not.toBe(0)
+    })
+    it('ls --customer lists one customer by their external id', async () => {
+      mocks.mockGet('/subscriptions', { subscriptions: [] })
+      const r = await run(['billing', 'subscriptions', 'ls', '--customer', 'acme-in-our-app'])
+      expect(r.exitCode).toBe(0)
+    })
+    it('plan moves a subscription', async () => {
+      const cap = mocks.mockPostCapture('/subscriptions/s1/plan', { subscription: { id: 'sub-1', shortId: 's1', planCode: 'team' } }, 200)
+      const r = await run(['billing', 'subscriptions', 'plan', 's1', 'team'])
+      expect(r.exitCode).toBe(0)
+      expect(cap.body).toEqual({ planId: 'team' })
+    })
+  })
 })

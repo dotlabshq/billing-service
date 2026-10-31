@@ -151,17 +151,25 @@ function plansCommand(http: ApiClient, cli: string): Command {
 }
 
 // ── subscriptions ─────────────────────────────────────────────────────────────
-type SubRow = { id: string; shortId: string; customerName: string | null; customerId: string; planCode: string; status: string; currency: string; currentPeriodStart: number; currentPeriodEnd: number }
+type SubRow = {
+  id: string; shortId: string; customerName: string | null; customerId: string; planCode: string; status: string; currency: string
+  currentPeriodStart: number; currentPeriodEnd: number
+  collection?: string; provider?: string | null; providerRef?: string | null; cancelAtPeriodEnd?: boolean; endedReason?: string | null
+}
 function subscriptionsCommand(http: ApiClient, cli: string): Command {
-  const list = async (opts: { output: string; status?: string }) => {
-    const q = opts.status ? `?status=${encodeURIComponent(opts.status)}` : ''
+  const list = async (opts: { output: string; status?: string; customer?: string }) => {
+    const p = new URLSearchParams()
+    if (opts.status) p.set('status', opts.status)
+    if (opts.customer) p.set('customer', opts.customer)
+    const q = p.size ? `?${p}` : ''
     const res = await http.get<{ subscriptions: SubRow[] }>(`/subscriptions${q}`).catch(die)
     printOutput(res.subscriptions, opts.output, (wide) => {
       table(res.subscriptions, [
         { key: 'shortId', label: 'ID' },
         { key: 'customerName', label: 'CUSTOMER', fmt: (v, r) => (v as string) ?? (r as SubRow).customerId },
         { key: 'planCode', label: 'PLAN' },
-        { key: 'status', label: 'STATUS' },
+        { key: 'status', label: 'STATUS', fmt: (v, r) => (r as SubRow).cancelAtPeriodEnd ? `${v as string} (ends)` : (v as string) },
+        { key: 'collection', label: 'COLLECTED BY', fmt: (v, r) => (r as SubRow).provider ?? (v as string) ?? 'invoice' },
         { key: 'currentPeriodEnd', label: 'PERIOD END', fmt: (v) => fmtDate(v as number) },
         { key: 'currentPeriodStart', label: 'PERIOD START', wide: true, fmt: (v) => fmtDate(v as number) },
         { key: 'id', label: 'FULL ID', wide: true },
@@ -170,23 +178,39 @@ function subscriptionsCommand(http: ApiClient, cli: string): Command {
     }, 'id')
   }
   const cmd = new Command('subscriptions').aliases(['subs', 'subscription']).description('Customer subscriptions to plans')
-    .option(...outputOption()).option('--status <status>', 'active | canceled').action(list)
-  cmd.addCommand(new Command('ls').option(...outputOption()).option('--status <status>').description('List subscriptions')
-    .action(function (this: Command) { const s = this.opts() as { output?: string; status?: string }; const p = (this.parent?.opts() ?? {}) as { output?: string; status?: string }; return list({ output: s.output && s.output !== 'table' ? s.output : p.output ?? 'table', status: s.status ?? p.status }) }))
+    .option(...outputOption()).option('--status <status>', 'incomplete | active | past_due | canceled')
+    .action(list)
+  // `--customer` lives on `ls` only: on the parent it would take `create --customer`.
+  cmd.addCommand(new Command('ls').option(...outputOption()).option('--status <status>').option('--customer <ref>', 'One customer — id / short_id / external_id').description('List subscriptions')
+    .action(function (this: Command) {
+      type O = { output?: string; status?: string; customer?: string }
+      const s = this.opts() as O; const p = (this.parent?.opts() ?? {}) as O
+      return list({ output: s.output && s.output !== 'table' ? s.output : p.output ?? 'table', status: s.status ?? p.status, ...(s.customer ? { customer: s.customer } : {}) })
+    }))
   cmd.addCommand(new Command('create').description('Subscribe a customer to a plan')
     .requiredOption('--customer <ref>', 'Customer id / short_id / external_id')
     .requiredOption('--plan <ref>', 'Plan id / short_id / code')
-    .action(async (o: { customer: string; plan: string }) => {
-      const res = await http.post<{ subscription: SubRow }>('/subscriptions', { customerId: o.customer, planId: o.plan }).catch(die)
-      success(`Subscribed ${res.subscription.customerName ?? res.subscription.customerId} to ${res.subscription.planCode}`)
-      kv([['id', res.subscription.shortId], ['plan', res.subscription.planCode], ['period ends', fmtDate(res.subscription.currentPeriodEnd)]])
+    .option('--collection <who>', 'invoice (default) — billed at period close · provider — a payment provider collects; a paid plan waits, incomplete, for checkout')
+    .action(async (o: { customer: string; plan: string; collection?: string }) => {
+      if (o.collection && o.collection !== 'invoice' && o.collection !== 'provider') fatal('--collection is invoice or provider')
+      const res = await http.post<{ subscription: SubRow }>('/subscriptions', { customerId: o.customer, planId: o.plan, ...(o.collection ? { collection: o.collection } : {}) }).catch(die)
+      success(`Subscribed ${res.subscription.customerName ?? res.subscription.customerId} to ${res.subscription.planCode} (${res.subscription.status})`)
+      kv([['id', res.subscription.shortId], ['plan', res.subscription.planCode], ['status', res.subscription.status], ['period ends', fmtDate(res.subscription.currentPeriodEnd)]])
+      if (res.subscription.status === 'incomplete') console.log(`\n  Next: ${cli} stripe checkout --subscription ${res.subscription.shortId} --success <url> --cancel <url>`)
+    }))
+  cmd.addCommand(new Command('plan').argument('<ref>').argument('<plan>', 'Plan id / short_id / code').description('Move an invoice-collected subscription to another plan')
+    .action(async (ref: string, plan: string) => {
+      const res = await http.post<{ subscription: SubRow }>(`/subscriptions/${ref}/plan`, { planId: plan }).catch(die)
+      success(`Subscription ${res.subscription.shortId} is now on ${res.subscription.planCode}`)
     }))
   cmd.addCommand(new Command('get').argument('<ref>').description('Show a subscription').option(...outputOption())
     .action(async (ref: string, o: { output: string }) => {
       const res = await http.get<{ subscription: SubRow }>(`/subscriptions/${ref}`).catch(die)
       const s = res.subscription
       printOutput(s as unknown as Record<string, unknown>, o.output, () => kv([
-        ['id', s.shortId], ['customer', s.customerName ?? s.customerId], ['plan', s.planCode], ['status', s.status],
+        ['id', s.shortId], ['customer', s.customerName ?? s.customerId], ['plan', s.planCode],
+        ['status', s.cancelAtPeriodEnd ? `${s.status} — ends at period end` : s.endedReason ? `${s.status} (${s.endedReason})` : s.status],
+        ['collected by', s.provider ? `${s.provider} ${s.providerRef ?? ''}`.trim() : s.collection ?? 'invoice'],
         ['period', `${fmtDate(s.currentPeriodStart)} → ${fmtDate(s.currentPeriodEnd)}`], ['full_id', s.id],
       ]), 'id')
     }))
