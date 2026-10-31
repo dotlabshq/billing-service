@@ -18,6 +18,16 @@ const CreatePlan = z.object({ code: z.string().min(1), name: z.string().min(1), 
 const UpdatePlan = z.object({ name: z.string().min(1).optional(), baseAmountCents: z.number().int().min(0).optional(), charges: z.array(ChargeSchema).optional() }).refine((d) => Object.keys(d).length > 0, { message: 'Provide a field' })
 const CreateSub = z.object({ customerId: z.string().min(1), planId: z.string().min(1), collection: z.enum(['invoice', 'provider']).optional() })
 const CancelSub = z.object({ reason: z.string().optional() })
+const ProviderState = z.object({
+  provider: z.string().min(1),
+  providerRef: z.string().min(1),
+  status: z.enum(['active', 'past_due', 'canceled']),
+  planCode: z.string().min(1),
+  currentPeriodStart: z.number().int(),
+  currentPeriodEnd: z.number().int(),
+  cancelAtPeriodEnd: z.boolean(),
+  endedReason: z.string().optional(),
+})
 const RecordUsage = z.object({
   subscriptionId: z.string().min(1),
   metricCode: z.string().min(1),
@@ -73,6 +83,12 @@ export function billingRouter(store: Store, orgBaseUrl: string, customersBaseUrl
   }
   const adminOnly = gate('admin', false)
   const writer = gate('member', true)
+  // The provider path: what a payment provider reports about a subscription it
+  // collects. Only a plane service (stripe-service, from a verified Stripe
+  // webhook) may say "the customer paid" — a person or an org's integration
+  // saying it would be a free subscription.
+  const providerOnly: MiddlewareHandler = async (c, next) =>
+    c.get('orgRole') === 'service' ? next() : c.json({ error: 'forbidden', message: 'Only a payment provider service reports provider state' }, 403)
 
   const orgOf = (c: { get: (k: string) => unknown }) => c.get('orgId') as string
   const bearerOf = (c: { get: (k: string) => unknown }) => c.get('bearer') as string
@@ -127,6 +143,16 @@ export function billingRouter(store: Store, orgBaseUrl: string, customersBaseUrl
   app.post('/subscriptions/:ref/cancel', writer, zValidator('json', CancelSub), async (c) => {
     const subscription = await store.cancelSubscription(orgOf(c), c.req.param('ref'), c.req.valid('json').reason ?? '', actorOf(c)).catch(fail)
     return c.json({ subscription })
+  })
+
+  app.put('/subscriptions/:ref/provider', providerOnly, zValidator('json', ProviderState), async (c) => {
+    const body = c.req.valid('json')
+    const r = await store.reconcileProvider(orgOf(c), c.req.param('ref'), {
+      provider: body.provider, providerRef: body.providerRef, status: body.status, planCode: body.planCode,
+      currentPeriodStart: body.currentPeriodStart, currentPeriodEnd: body.currentPeriodEnd,
+      cancelAtPeriodEnd: body.cancelAtPeriodEnd, ...(body.endedReason ? { endedReason: body.endedReason } : {}),
+    }, actorOf(c)).catch(fail)
+    return c.json(r)
   })
 
   // rating preview — what a subscription's period would bill (no invoice)

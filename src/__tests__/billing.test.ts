@@ -9,6 +9,8 @@ type Plan = { id: string; shortId: string; code: string; currency: string; baseA
 type Sub = {
   id: string; shortId: string; customerId: string; customerName: string | null
   planCode: string; currency: string; status: string; collection: string
+  provider: string | null; providerRef: string | null
+  cancelAtPeriodEnd: boolean; endedReason: string | null
   currentPeriodStart: number; currentPeriodEnd: number
 }
 type Rating = { totalCents: number; baseAmountCents: number; lines: { metricCode: string; quantity: number; amountCents: number }[] }
@@ -189,6 +191,88 @@ describe('who collects the money', () => {
     expect(listed.subscriptions.map((s) => s.id)).toEqual([subscription.id])
     const { report } = await json<CloseReport>(await app.post('/close', { force: true }))
     expect(report.closed).toHaveLength(0)
+    expect(invoicesRaised).toHaveLength(0)
+  })
+})
+
+describe('what a payment provider reports', () => {
+  const svc = { token: makeServiceToken('stripe-service') }
+  const T0 = 1_760_000_000_000
+  const T1 = T0 + 30 * 86_400_000
+  let pro: Plan
+  let team: Plan
+  let sub: Sub
+  const state = (over: Record<string, unknown> = {}) => ({
+    provider: 'stripe', providerRef: 'sub_1', status: 'active', planCode: 'pro',
+    currentPeriodStart: T0, currentPeriodEnd: T1, cancelAtPeriodEnd: false, ...over,
+  })
+  const report = (over: Record<string, unknown> = {}, o: { token?: string } = svc) =>
+    app.put(`/subscriptions/${sub.id}/provider`, state(over), o)
+  const body = async (res: Response) => json<{ subscription: Sub; changed: string[] }>(res)
+
+  beforeEach(async () => {
+    pro = (await json<{ plan: Plan }>(await app.post('/plans', { code: 'pro', name: 'Pro', currency: 'EUR', baseAmountCents: 1900 }))).plan
+    team = (await json<{ plan: Plan }>(await app.post('/plans', { code: 'team', name: 'Team', currency: 'EUR', baseAmountCents: 4900 }))).plan
+    sub = (await json<{ subscription: Sub }>(await app.post('/subscriptions', { customerId: 'cus_1', planId: pro.id, collection: 'provider' }))).subscription
+  })
+
+  it('the first payment links the subscription and makes it active', async () => {
+    const r = await body(await report())
+    expect(r.subscription).toMatchObject({ status: 'active', provider: 'stripe', providerRef: 'sub_1', currentPeriodStart: T0, currentPeriodEnd: T1 })
+    expect(r.changed).toEqual(['SubscriptionProviderLinked', 'SubscriptionPeriodRolled', 'SubscriptionStatusChanged'])
+  })
+
+  it('the same state reported twice writes nothing the second time, because webhooks are redelivered', async () => {
+    await report()
+    expect((await body(await report())).changed).toEqual([])
+  })
+
+  it('follows the provider through a failed renewal and back', async () => {
+    await report()
+    expect((await body(await report({ status: 'past_due' }))).subscription.status).toBe('past_due')
+    expect((await body(await report({ status: 'active' }))).subscription.status).toBe('active')
+  })
+
+  it('records a plan change and a cancel-at-period-end, and stays active until the end', async () => {
+    await report()
+    const r = await body(await report({ planCode: 'team', cancelAtPeriodEnd: true }))
+    expect(r.subscription).toMatchObject({ planId: team.id, planCode: 'team', cancelAtPeriodEnd: true, status: 'active' })
+  })
+
+  it('ends it with the reason the provider gives, and an ended subscription does not come back', async () => {
+    await report()
+    const r = await body(await report({ status: 'canceled', endedReason: 'payment_failed' }))
+    expect(r.subscription).toMatchObject({ status: 'canceled', endedReason: 'payment_failed' })
+    expect((await body(await report({ status: 'canceled' }))).changed).toEqual([])
+    expect((await report({ status: 'active' })).status).toBe(409)
+  })
+
+  it('refuses a second provider id for a linked subscription', async () => {
+    await report()
+    const res = await report({ providerRef: 'sub_other' })
+    expect(res.status).toBe(409)
+    expect((await json<{ error: string }>(res)).error).toBe('provider_ref_mismatch')
+  })
+
+  it('refuses a plan code this org does not have, rather than inventing one', async () => {
+    expect((await report({ planCode: 'enterprise' })).status).toBe(422)
+  })
+
+  it('refuses to report on a subscription this service invoices', async () => {
+    const own = (await json<{ subscription: Sub }>(await app.post('/subscriptions', { customerId: 'cus_1', planId: team.id }))).subscription
+    const res = await app.put(`/subscriptions/${own.id}/provider`, state(), svc)
+    expect(res.status).toBe(409)
+  })
+
+  it('takes this only from a plane service: a member saying "paid" would be a free subscription', async () => {
+    expect((await report({}, {})).status).toBe(403)
+  })
+
+  it('a provider-collected subscription is never invoiced by the close', async () => {
+    await report({ currentPeriodStart: 1_000, currentPeriodEnd: 2_000 })
+    const { report: closeReport } = await json<CloseReport>(await app.post('/close', {}))
+    expect(closeReport.closed).toHaveLength(0)
+    expect(closeReport.skipped.map((s) => s.reason)).toContain('provider_collected')
     expect(invoicesRaised).toHaveLength(0)
   })
 })

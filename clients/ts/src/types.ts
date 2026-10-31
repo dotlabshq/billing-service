@@ -99,6 +99,11 @@ export interface SubscriptionRow {
   status: SubscriptionStatus | null
   /** NULL on rows folded from events that predate it — read as `invoice`. */
   collection: Collection | null
+  /** NULL until a provider links it. */
+  provider: string | null
+  provider_ref: string | null
+  cancel_at_period_end: boolean | null
+  ended_reason: string | null
   current_period_start: number
   current_period_end: number
   started_at: number
@@ -116,6 +121,14 @@ export interface Subscription {
   currency: string
   status: SubscriptionStatus
   collection: Collection
+  /** The payment provider that collects it (`stripe`), once linked. */
+  provider: string | null
+  /** The provider's own id for it (Stripe `sub_…`), once linked. */
+  providerRef: string | null
+  /** Asked to stop at the end of the current period; still active until then. */
+  cancelAtPeriodEnd: boolean
+  /** Why it ended: the cancel reason, `upgraded`, `checkout_expired`, … */
+  endedReason: string | null
   currentPeriodStart: number
   currentPeriodEnd: number
   startedAt: number
@@ -135,6 +148,24 @@ export interface CreateSubscriptionInput {
    * A free plan is `active` either way.
    */
   collection?: Collection
+}
+
+/**
+ * A payment provider's view of a subscription, as it is now. The provider
+ * sends the whole state, not a change: billing compares it with what it has
+ * and records only what differs, so the same state sent twice is a no-op.
+ */
+export interface ProviderSubscriptionState {
+  provider: string
+  providerRef: string
+  status: 'active' | 'past_due' | 'canceled'
+  /** A plan code of this org — the provider's price maps back to it. */
+  planCode: string
+  currentPeriodStart: number
+  currentPeriodEnd: number
+  cancelAtPeriodEnd: boolean
+  /** Recorded as the reason when `status` is `canceled`. */
+  endedReason?: string
 }
 
 // ── usage (metering) ──────────────────────────────────────────────────────────

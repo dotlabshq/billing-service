@@ -154,6 +154,7 @@ export async function makeTestApp(fb: TestFoldBase, orgId: string) {
     get: (path: string, o?: Parameters<typeof req>[3]) => req('GET', path, undefined, o),
     post: (path: string, body: unknown, o?: Parameters<typeof req>[3]) => req('POST', path, body, o),
     patch: (path: string, body: unknown, o?: Parameters<typeof req>[3]) => req('PATCH', path, body, o),
+    put: (path: string, body: unknown, o?: Parameters<typeof req>[3]) => req('PUT', path, body, o),
     del: (path: string, o?: Parameters<typeof req>[3]) => req('DELETE', path, undefined, o),
     unauth: (path: string) => app.fetch(new Request(`http://localhost${path}`, { method: 'GET' })),
   }

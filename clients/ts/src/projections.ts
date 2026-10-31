@@ -63,7 +63,20 @@ export const readSubscriptions = defineProjection('subscriptions', SubscriptionE
     current_period_start: e.currentPeriodStart,
     current_period_end: e.currentPeriodEnd,
   })),
-  SubscriptionCanceled: on.SubscriptionCanceled.upsert(() => ({ status: 'canceled' })),
+  SubscriptionCanceled: on.SubscriptionCanceled.upsert((e) => ({ status: 'canceled', ended_reason: e.reason })),
+  SubscriptionProviderLinked: on.SubscriptionProviderLinked.upsert((e) => ({
+    provider: e.provider,
+    provider_ref: e.providerRef,
+  })),
+  SubscriptionStatusChanged: on.SubscriptionStatusChanged.upsert((e) => ({ status: e.status })),
+  SubscriptionPlanChanged: on.SubscriptionPlanChanged.upsert((e) => ({
+    plan_id: e.planId,
+    plan_code: e.planCode,
+    currency: e.currency,
+  })),
+  SubscriptionCancelAtPeriodEndSet: on.SubscriptionCancelAtPeriodEndSet.upsert((e) => ({
+    cancel_at_period_end: e.cancelAtPeriodEnd,
+  })),
 }))
 
 // Append-only meter (ADR-011). Row keyed by the usage stream id (= idempotency

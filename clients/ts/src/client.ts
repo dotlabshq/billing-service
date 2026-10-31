@@ -2,7 +2,7 @@ import type {
   Metric, Plan, Subscription, Usage, PeriodRating, CloseReport, ClosePeriodsInput,
   CreateMetricInput, UpdateMetricInput,
   CreatePlanInput, UpdatePlanInput,
-  CreateSubscriptionInput, RecordUsageInput,
+  CreateSubscriptionInput, RecordUsageInput, ProviderSubscriptionState,
 } from './types.js'
 
 export type {
@@ -10,7 +10,7 @@ export type {
   Usage, RatedLine, PeriodRating, CloseResult, CloseReport, ClosePeriodsInput,
   MetricRow, PlanRow, SubscriptionRow, UsageRow, CloseRow,
   CreateMetricInput, UpdateMetricInput, CreatePlanInput, UpdatePlanInput,
-  CreateSubscriptionInput, RecordUsageInput,
+  CreateSubscriptionInput, RecordUsageInput, ProviderSubscriptionState,
 } from './types.js'
 
 export interface BillingClientOptions {
@@ -140,6 +140,13 @@ export class BillingClient {
   }
   async cancelSubscription(ref: string, reason?: string): Promise<Subscription> {
     return (await this.api<{ subscription: Subscription }>('POST', `/subscriptions/${ref}/cancel`, { reason: reason ?? '' })).subscription
+  }
+  /**
+   * Report a payment provider's current state of a subscription (service
+   * token only). Idempotent: billing records only what differs.
+   */
+  async reconcileProviderSubscription(ref: string, state: ProviderSubscriptionState): Promise<{ subscription: Subscription; changed: string[] }> {
+    return await this.api<{ subscription: Subscription; changed: string[] }>('PUT', `/subscriptions/${ref}/provider`, state)
   }
 
   // ── usage (metering) ──────────────────────────────────────────────────────--

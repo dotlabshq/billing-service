@@ -107,6 +107,29 @@ export const SubscriptionEvents = defineAggregate('subscription', {
     reason: z.string(),
     at: z.number().int(),
   }),
+  // ── written only by the provider path (PUT /subscriptions/:ref/provider) ──
+  // The provider's own id for this subscription, set once.
+  SubscriptionProviderLinked: z.object({
+    provider: z.string().min(1),
+    providerRef: z.string().min(1),
+    at: z.number().int(),
+  }),
+  // active ⇄ past_due as the provider collects, fails, and recovers.
+  SubscriptionStatusChanged: z.object({
+    status: z.enum(['active', 'past_due']),
+    at: z.number().int(),
+  }),
+  SubscriptionPlanChanged: z.object({
+    planId: z.string().min(1),
+    planCode: z.string(),
+    currency: z.string().length(3),
+    at: z.number().int(),
+  }),
+  // The customer asked to stop at the end of the period; still active until then.
+  SubscriptionCancelAtPeriodEndSet: z.object({
+    cancelAtPeriodEnd: z.boolean(),
+    at: z.number().int(),
+  }),
 })
 
 // ── usage ───────────────────────────────────────────────────────────────────

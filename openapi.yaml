@@ -282,6 +282,42 @@ paths:
         "200": { description: Canceled }
         "404": { description: No such subscription in this org }
 
+  /subscriptions/{ref}/provider:
+    put:
+      tags: [subscriptions]
+      summary: Report a payment provider's state of a subscription it collects
+      description: |
+        Service token only — stripe-service calls it from a verified Stripe
+        webhook. Idempotent: the same state twice records nothing the second
+        time. Links the subscription on first report (`providerRef` is fixed
+        from then on), then follows plan, period, cancel-at-period-end and
+        status (`active` ⇄ `past_due`, or `canceled`). A canceled subscription
+        does not come back.
+      parameters:
+        - { name: ref, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ProviderSubscriptionState" }
+      responses:
+        "200":
+          description: Reconciled
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  subscription: { $ref: "#/components/schemas/Subscription" }
+                  changed:
+                    type: array
+                    items: { type: string }
+                    description: The events recorded — empty when nothing differed
+        "403": { description: Not a service token }
+        "404": { description: No such subscription }
+        "409": { description: "not_provider_collected · provider_ref_mismatch · already_canceled · conflict (retry)" }
+        "422": { description: plan_not_found — the provider names a plan code this org does not have }
+
   /subscriptions/{ref}/rating:
     parameters:
       - { name: ref, in: path, required: true, schema: { type: string } }
@@ -359,6 +395,11 @@ paths:
 
         `force` closes a period that has not ended yet, which is how a test or a
         one-off correction gets done.
+
+        Only invoice-collected, active subscriptions are invoiced. Skipped, with
+        the reason: `provider_collected` (a payment provider charges it — invoicing
+        here too would bill twice), the status for anything not active
+        (`incomplete`, `past_due`, `canceled`), `not_due`, `already_closed`.
       requestBody:
         content:
           application/json:
@@ -459,9 +500,29 @@ components:
           description: |
             Who collects: `invoice` — this service, at period close; `provider` —
             a payment provider (stripe-service), which reports back.
+        provider: { type: [string, "null"], description: "The payment provider collecting it (`stripe`), once linked" }
+        providerRef: { type: [string, "null"], description: "The provider's own id for it (Stripe `sub_…`), once linked" }
+        cancelAtPeriodEnd: { type: boolean, description: Asked to stop at the end of the period; still active until then }
+        endedReason: { type: [string, "null"], description: "Why it ended — the cancel reason, `upgraded`, `checkout_expired`, …" }
         currentPeriodStart: { type: integer }
         currentPeriodEnd: { type: integer }
         createdAt: { type: integer }
+
+    ProviderSubscriptionState:
+      type: object
+      description: |
+        A payment provider's whole current view of a subscription. Not a change:
+        billing compares it with what it has and records only what differs.
+      required: [provider, providerRef, status, planCode, currentPeriodStart, currentPeriodEnd, cancelAtPeriodEnd]
+      properties:
+        provider: { type: string, example: stripe }
+        providerRef: { type: string, example: sub_1Q2w3E }
+        status: { type: string, enum: [active, past_due, canceled] }
+        planCode: { type: string, description: A plan code of this org }
+        currentPeriodStart: { type: integer }
+        currentPeriodEnd: { type: integer }
+        cancelAtPeriodEnd: { type: boolean }
+        endedReason: { type: string, description: "Recorded as the reason when status is canceled (default `provider_canceled`)" }
 
     UsageEvent:
       type: object

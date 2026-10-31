@@ -4,7 +4,7 @@ import { MetricEvents, PlanEvents, SubscriptionEvents, UsageEvents, CloseEvents 
 import type {
   Metric, MetricRow, CreateMetricInput, UpdateMetricInput,
   Plan, PlanRow, Charge, CreatePlanInput, UpdatePlanInput,
-  Subscription, SubscriptionRow, SubscriptionStatus, Collection,
+  Subscription, SubscriptionRow, SubscriptionStatus, Collection, ProviderSubscriptionState,
   Usage, UsageRow, RecordUsageInput, PeriodRating, RatedLine, Aggregation,
   CloseRow, CloseResult, ClosePeriodsInput,
 } from '@baseworks/billing'
@@ -163,6 +163,8 @@ export function createStore(fb: FoldBase) {
     id: r.id, shortId: r.short_id, customerId: r.customer_id, customerName: orNull(r.customer_name),
     planId: r.plan_id, planCode: r.plan_code, currency: r.currency,
     status: statusOf(r), collection: r.collection ?? 'invoice',
+    provider: r.provider || null, providerRef: r.provider_ref || null,
+    cancelAtPeriodEnd: !!r.cancel_at_period_end, endedReason: r.ended_reason || null,
     currentPeriodStart: r.current_period_start, currentPeriodEnd: r.current_period_end,
     startedAt: r.started_at, createdAt: r.created_at, updatedAt: r.updated_at,
   })
@@ -284,6 +286,59 @@ export function createStore(fb: FoldBase) {
     }
   }
 
+  /**
+   * Bring a provider-collected subscription in line with the provider's view
+   * of it. The provider sends its whole current state; this records only what
+   * differs, in the order a reader would expect (linked, plan, period,
+   * cancel-at-period-end, status), so a redelivered or out-of-order webhook
+   * that carries the same state writes nothing.
+   */
+  async function reconcileProvider(orgId: string, ref: string, state: ProviderSubscriptionState, actor: string): Promise<{ subscription: Subscription; changed: string[] }> {
+    const row = await subRowByRef(orgId, ref); if (!row) throw new StoreError(404, 'not_found', `Subscription not found: ${ref}`)
+    if ((row.collection ?? 'invoice') !== 'provider') {
+      throw new StoreError(409, 'not_provider_collected', 'This subscription is collected by invoice, not by a payment provider')
+    }
+    if (row.provider_ref && row.provider_ref !== state.providerRef) {
+      throw new StoreError(409, 'provider_ref_mismatch', `Subscription is linked to ${row.provider_ref}, not ${state.providerRef}`)
+    }
+    const current = statusOf(row)
+    if (current === 'canceled') {
+      // An ended subscription does not come back; a provider that says it is
+      // still canceled is only repeating itself.
+      if (state.status === 'canceled') return { subscription: toSubscription(row), changed: [] }
+      throw new StoreError(409, 'already_canceled', 'Subscription is canceled; a new one has to be opened')
+    }
+
+    const { subscriptions, version } = scoped(orgId)
+    const changed: string[] = []
+    const emit = async (type: string, payload: Record<string, unknown>) => {
+      await subscriptions.emit(row.id, await version(row.id), type as never, { ...payload, at: Date.now() } as never, { actor }).catch((e: unknown) => {
+        if (e instanceof FoldBaseError && e.status === 409) throw new StoreError(409, 'conflict', 'Subscription changed concurrently — retry')
+        throw e
+      })
+      changed.push(type)
+    }
+
+    if (!row.provider_ref) await emit('SubscriptionProviderLinked', { provider: state.provider, providerRef: state.providerRef })
+    if (state.planCode !== row.plan_code) {
+      const plan = await getPlan(orgId, state.planCode)
+      if (!plan) throw new StoreError(422, 'plan_not_found', `The provider names plan '${state.planCode}', which this org does not have`)
+      await emit('SubscriptionPlanChanged', { planId: plan.id, planCode: plan.code, currency: plan.currency })
+    }
+    if (state.currentPeriodStart !== row.current_period_start || state.currentPeriodEnd !== row.current_period_end) {
+      await emit('SubscriptionPeriodRolled', { currentPeriodStart: state.currentPeriodStart, currentPeriodEnd: state.currentPeriodEnd })
+    }
+    if (state.cancelAtPeriodEnd !== !!row.cancel_at_period_end) {
+      await emit('SubscriptionCancelAtPeriodEndSet', { cancelAtPeriodEnd: state.cancelAtPeriodEnd })
+    }
+    if (state.status === 'canceled') {
+      await emit('SubscriptionCanceled', { reason: state.endedReason || 'provider_canceled' })
+    } else if (state.status !== current) {
+      await emit('SubscriptionStatusChanged', { status: state.status })
+    }
+    return { subscription: (await getSubscription(orgId, row.id))!, changed }
+  }
+
   // ── period close (ADR-011 §3) ─────────────────────────────────────────────--
   /** Deterministic per-(subscription, period) marker id → idempotent close. */
   function closeStreamId(subscriptionId: string, period: number): string {
@@ -358,6 +413,9 @@ export function createStore(fb: FoldBase) {
     }
     const closed: CloseResult[] = []; const skipped: CloseResult[] = []
     for (const sub of subs) {
+      // A provider charges these itself; invoicing them here too would bill
+      // the customer twice for one period.
+      if ((sub.collection ?? 'invoice') === 'provider') { skipped.push({ subscriptionId: sub.id, subscriptionShortId: sub.short_id, period: sub.current_period_start, invoiceId: null, invoiceNumber: null, totalCents: 0, currency: sub.currency, status: 'skipped', reason: 'provider_collected' }); continue }
       if (statusOf(sub) !== 'active') { skipped.push({ subscriptionId: sub.id, subscriptionShortId: sub.short_id, period: sub.current_period_start, invoiceId: null, invoiceNumber: null, totalCents: 0, currency: sub.currency, status: 'skipped', reason: statusOf(sub) }); continue }
       const due = opts.force || sub.current_period_end <= asOf
       if (!due) { skipped.push({ subscriptionId: sub.id, subscriptionShortId: sub.short_id, period: sub.current_period_start, invoiceId: null, invoiceNumber: null, totalCents: 0, currency: sub.currency, status: 'skipped', reason: 'not_due' }); continue }
@@ -370,7 +428,7 @@ export function createStore(fb: FoldBase) {
   return {
     listMetrics, getMetric, createMetric, updateMetric, archiveMetric,
     listPlans, getPlan, createPlan, updatePlan, archivePlan,
-    listSubscriptions, getSubscription, createSubscription, cancelSubscription,
+    listSubscriptions, getSubscription, createSubscription, cancelSubscription, reconcileProvider,
     recordUsage, listUsage, rateSubscriptionPeriod,
     closePeriods,
   }
