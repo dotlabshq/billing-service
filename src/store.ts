@@ -33,7 +33,8 @@ function addMonth(ms: number): number {
  */
 
 export class StoreError extends Error {
-  constructor(readonly status: number, readonly code: string, message?: string) {
+  /** `extra` is merged into the error body — what a caller needs to act on it. */
+  constructor(readonly status: number, readonly code: string, message?: string, readonly extra: Record<string, unknown> = {}) {
     super(message ?? code); this.name = 'StoreError'
   }
 }
@@ -184,6 +185,19 @@ export function createStore(fb: FoldBase) {
     const r = await subRowByRef(orgId, ref); return r ? toSubscription(r) : null
   }
   /** Create with a pre-resolved customer (via customers-service) + a plan ref. */
+  const LIVE: readonly SubscriptionStatus[] = ['incomplete', 'active', 'past_due']
+  /** A customer's subscriptions that are not over: incomplete, active, past_due. */
+  async function liveRowsOf(orgId: string, customerId: string): Promise<SubscriptionRow[]> {
+    const { q } = scoped(orgId)
+    const res = await q.query<SubscriptionRow>('subscriptions', { where: { customer_id: { eq: customerId } }, limit: 200 })
+    return res.rows.filter((r) => LIVE.includes(statusOf(r)))
+  }
+  /** Whether a row is on a free plan. A plan that no longer exists is not assumed free. */
+  async function onFreePlan(orgId: string, r: SubscriptionRow): Promise<boolean> {
+    const plan = await getPlan(orgId, r.plan_id)
+    return !!plan && isFree(plan)
+  }
+
   async function createSubscription(orgId: string, input: { customerId: string; customerName: string; planRef: string; collection?: Collection }, actor: string): Promise<Subscription> {
     const plan = await getPlan(orgId, input.planRef)
     if (!plan) throw new StoreError(404, 'plan_not_found', `Plan not found: ${input.planRef}`)
@@ -192,6 +206,21 @@ export function createStore(fb: FoldBase) {
     // whoever would have collected. A paid plan a provider collects waits for
     // the provider to report the first payment.
     const status = collection === 'provider' && !isFree(plan) ? 'incomplete' : 'active'
+
+    // One live subscription per customer. The single exception is the way up
+    // from a free plan to a paid one a provider collects: that opens
+    // `incomplete` beside the free one, and the free one is ended as
+    // `upgraded` only once the provider reports the payment — so a customer who
+    // abandons the checkout is still on the free plan, not on nothing.
+    const live = await liveRowsOf(orgId, input.customerId)
+    if (live.length > 0) {
+      const upgrading = status === 'incomplete' && live.every((r) => statusOf(r) === 'active')
+        && (await Promise.all(live.map((r) => onFreePlan(orgId, r)))).every(Boolean)
+      if (!upgrading) {
+        throw new StoreError(409, 'already_subscribed', 'This customer already has a live subscription — change its plan, or end it first',
+          { subscriptionId: live[0]!.id })
+      }
+    }
     const { subscriptions } = scoped(orgId)
     const id = SubscriptionEvents.newId()
     const now = Date.now()
@@ -335,6 +364,14 @@ export function createStore(fb: FoldBase) {
       await emit('SubscriptionCanceled', { reason: state.endedReason || 'provider_canceled' })
     } else if (state.status !== current) {
       await emit('SubscriptionStatusChanged', { status: state.status })
+    }
+    // The first payment of an upgrade ends the free plan it upgrades from.
+    if (current === 'incomplete' && state.status !== 'canceled') {
+      for (const other of await liveRowsOf(orgId, row.customer_id)) {
+        if (other.id === row.id || !(await onFreePlan(orgId, other))) continue
+        await subscriptions.emit(other.id, await version(other.id), 'SubscriptionCanceled', { reason: 'upgraded', at: Date.now() }, { actor })
+          .catch((e: unknown) => { if (!(e instanceof FoldBaseError && e.status === 409)) throw e })
+      }
     }
     return { subscription: (await getSubscription(orgId, row.id))!, changed }
   }

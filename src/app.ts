@@ -75,7 +75,7 @@ export function createApp(fb: FoldBase, deps: AppDeps): Hono {
   // gateway path.
   app.route('/v1', router)
   app.onError((err, c) => {
-    if (err instanceof StoreError) return c.json({ error: err.code, message: err.message }, err.status as never)
+    if (err instanceof StoreError) return c.json({ error: err.code, message: err.message, ...err.extra }, err.status as never)
     const status = (err as { status?: number }).status
     if (typeof status === 'number' && status >= 400 && status < 600) return c.json({ error: (err as { code?: string }).code ?? 'error', message: err.message }, status as never)
     console.error(err)

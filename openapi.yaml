@@ -259,6 +259,22 @@ paths:
         "403": { description: "A viewer — this needs the member role (or a service token)" }
         "201": { description: Subscribed }
         "404": { description: customer_not_found, or no such plan }
+        "409":
+          description: |
+            already_subscribed — the customer has a live subscription (incomplete,
+            active or past_due). The body names it in `subscriptionId`: change its
+            plan, end it, or — when it is an unpaid attempt — send the customer to
+            pay for that one. The one exception: from an active free plan, a paid
+            plan with `collection: provider` opens `incomplete` beside it, and the
+            free one ends as `upgraded` when the provider reports the payment.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error: { type: string, example: already_subscribed }
+                  message: { type: string }
+                  subscriptionId: { type: string }
 
   /subscriptions/{ref}:
     parameters:

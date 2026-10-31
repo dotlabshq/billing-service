@@ -28,10 +28,11 @@ let orgId: string
 let restoreOrg: () => void
 
 const CUSTOMER = { id: 'cus_1', name: 'Acme GmbH' }
+const OTHER = { id: 'cus_2', name: 'Globex' }
 const json = <T>(res: Response) => res.json() as Promise<T>
 
 const arrange = (extra: Record<string, string> = {}) =>
-  fakeOrgService({ [orgId]: 'owner', ...extra }, {}, { cus_1: CUSTOMER })
+  fakeOrgService({ [orgId]: 'owner', ...extra }, {}, { cus_1: CUSTOMER, cus_2: OTHER })
 
 /** A meter, a plan that rates it, and a customer subscribed to that plan. */
 async function scaffold(over: { base?: number; rate?: number; agg?: string } = {}) {
@@ -101,7 +102,7 @@ describe('who may do what', () => {
   it('a service token may subscribe, cancel and meter, but not set prices or close', async () => {
     const { plan } = await scaffold()
     const token = makeServiceToken('stripe-service')
-    const res = await app.post('/subscriptions', { customerId: 'cus_1', planId: plan.id }, { token })
+    const res = await app.post('/subscriptions', { customerId: 'cus_2', planId: plan.id }, { token })
     expect(res.status).toBe(201)
     const { subscription } = await json<{ subscription: Sub }>(res)
     expect((await app.post('/usage', { subscriptionId: subscription.id, metricCode: 'api_calls', quantity: 1, transactionId: 't1' }, { token })).status).toBe(201)
@@ -259,7 +260,7 @@ describe('what a payment provider reports', () => {
   })
 
   it('refuses to report on a subscription this service invoices', async () => {
-    const own = (await json<{ subscription: Sub }>(await app.post('/subscriptions', { customerId: 'cus_1', planId: team.id }))).subscription
+    const own = (await json<{ subscription: Sub }>(await app.post('/subscriptions', { customerId: 'cus_2', planId: team.id }))).subscription
     const res = await app.put(`/subscriptions/${own.id}/provider`, state(), svc)
     expect(res.status).toBe(409)
   })
@@ -274,6 +275,63 @@ describe('what a payment provider reports', () => {
     expect(closeReport.closed).toHaveLength(0)
     expect(closeReport.skipped.map((s) => s.reason)).toContain('provider_collected')
     expect(invoicesRaised).toHaveLength(0)
+  })
+})
+
+describe('one live subscription per customer', () => {
+  const svc = { token: makeServiceToken('stripe-service') }
+  const plan = async (code: string, base: number) =>
+    (await json<{ plan: Plan }>(await app.post('/plans', { code, name: code, currency: 'EUR', baseAmountCents: base }))).plan
+  const subscribe = (planId: string, collection?: string) =>
+    app.post('/subscriptions', { customerId: 'cus_1', planId, ...(collection ? { collection } : {}) })
+  const sub = async (res: Response | Promise<Response>) => (await json<{ subscription: Sub }>(await res)).subscription
+  const paid = (ref: string) => app.put(`/subscriptions/${ref}/provider`, {
+    provider: 'stripe', providerRef: `sub_${ref}`, status: 'active', planCode: 'pro',
+    currentPeriodStart: 1, currentPeriodEnd: 2, cancelAtPeriodEnd: false,
+  }, svc)
+
+  it('a second subscription is refused, and the answer names the one there is', async () => {
+    const pro = await plan('pro', 1900)
+    const first = await sub(subscribe(pro.id))
+    const res = await subscribe(pro.id)
+    expect(res.status).toBe(409)
+    expect(await json<{ error: string; subscriptionId: string }>(res)).toMatchObject({ error: 'already_subscribed', subscriptionId: first.id })
+  })
+
+  it('an unpaid attempt counts as live, so the next attempt reuses it instead of piling up', async () => {
+    const pro = await plan('pro', 1900)
+    const attempt = await sub(subscribe(pro.id, 'provider'))
+    const res = await subscribe(pro.id, 'provider')
+    expect(res.status).toBe(409)
+    expect((await json<{ subscriptionId: string }>(res)).subscriptionId).toBe(attempt.id)
+  })
+
+  it('a canceled subscription is not live: the customer may subscribe again', async () => {
+    const pro = await plan('pro', 1900)
+    const first = await sub(subscribe(pro.id))
+    await app.post(`/subscriptions/${first.id}/cancel`, {})
+    expect((await subscribe(pro.id)).status).toBe(201)
+  })
+
+  it('upgrading from free opens the paid one beside it, and the payment ends the free one', async () => {
+    const hobby = await plan('hobby', 0)
+    const pro = await plan('pro', 1900)
+    const free = await sub(subscribe(hobby.id))
+    const up = await sub(subscribe(pro.id, 'provider'))
+    expect(up.status).toBe('incomplete')
+    // Until the payment arrives the customer is still on the free plan.
+    expect((await sub(app.get(`/subscriptions/${free.id}`))).status).toBe('active')
+
+    await paid(up.id)
+    expect((await sub(app.get(`/subscriptions/${free.id}`)))).toMatchObject({ status: 'canceled', endedReason: 'upgraded' })
+    expect((await sub(app.get(`/subscriptions/${up.id}`))).status).toBe('active')
+  })
+
+  it('there is no way up from a paid plan by opening another one: that is a plan change', async () => {
+    const pro = await plan('pro', 1900)
+    await plan('team', 4900)
+    await sub(subscribe(pro.id))
+    expect((await subscribe((await json<{ plan: Plan }>(await app.get('/plans/team'))).plan.id, 'provider')).status).toBe(409)
   })
 })
 
