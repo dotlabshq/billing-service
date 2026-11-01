@@ -194,11 +194,9 @@ export function billingRouter(store: Store, orgBaseUrl: string, customersBaseUrl
       const fin = await invoices.finalize(draft.id, o.dueAt !== undefined ? { dueAt: o.dueAt } : {})
       return { id: fin.id, number: fin.number }
     }
-    // Fail closed in production: without a lock, two concurrent closes can each
-    // pass the marker check and double-invoice. Require KV in prod.
-    if (kv === null && process.env['NODE_ENV'] === 'production') {
-      return c.json({ error: 'lock_required', message: 'Period close requires a configured lock (KV_CACHE_URL) in production' }, 503)
-    }
+    // No cache means no lock, in production too: the close still runs and its
+    // report says `locked: false`. The marker keeps a re-run from invoicing twice;
+    // what the lock adds is keeping two closes started at the same moment apart.
     const lock = await acquireLock(kv, `billing:close:lock:${orgId}`)
     if (lock.configured && !lock.acquired) return c.json({ error: 'close_in_progress', message: 'Another close is already running for this org' }, 409)
     try {

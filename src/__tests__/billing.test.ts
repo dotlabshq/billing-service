@@ -522,6 +522,23 @@ describe('period close', () => {
     // second guard, and the report is honest about not having had one.
     expect(report.locked).toBe(false)
   })
+
+  it('closes without a lock in production too, and says so', async () => {
+    // A deployment whose cache is not reachable must still be able to invoice;
+    // it used to answer 503 lock_required there and no period could close.
+    const { subscription } = await scaffold()
+    const was = process.env['NODE_ENV']
+    process.env['NODE_ENV'] = 'production'
+    try {
+      const res = await app.post('/close', { subscriptionId: subscription.id, force: true })
+      expect(res.status).toBe(200)
+      const { report } = await json<CloseReport>(res)
+      expect(report.locked).toBe(false)
+      expect(report.closed).toHaveLength(1)
+    } finally {
+      process.env['NODE_ENV'] = was
+    }
+  })
 })
 
 // ── org isolation ────────────────────────────────────────────────────────────
