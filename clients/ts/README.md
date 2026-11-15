@@ -10,16 +10,17 @@ pnpm add @baseworks/billing
 
 ## Client
 
-Everything is **org-scoped** (`X-Org-Id` + identity token). **Money is integer
-cents** throughout.
+Everything is **org-scoped** (`X-Org-Id` + token). **Money is integer cents** throughout. The wire is **snake_case**
+(0.4.0, workspace ADR 0003): options, inputs and everything the service answers. A service calling this on behalf of a
+request passes the request's **realm token** (`c.get('realm_token')`), never the raw `Authorization` header.
 
 ```ts
 import { createBillingClient } from '@baseworks/billing'
 
 const billing = createBillingClient({
-  baseUrl: process.env.BILLING_SERVICE_URL!,
-  token:   identityJwt,
-  orgId:   activeOrgId,
+  base_url: process.env.BILLING_SERVICE_URL!,
+  token:    realmToken,
+  org_id:   activeOrgId,
 })
 
 // 1. a billable metric
@@ -30,31 +31,31 @@ const apiCalls = await billing.createMetric({
 // 2. a plan — base fee + per-metric usage charges (all integer cents)
 const pro = await billing.createPlan({
   code: 'pro', name: 'Pro', currency: 'USD',
-  baseAmountCents: 4900,                               // $49.00 / month
-  charges: [{ metricCode: 'api_calls', unitAmountCents: 2 }], // $0.02 / call
+  base_amount_cents: 4900,                                       // $49.00 / month
+  charges: [{ metric_code: 'api_calls', unit_amount_cents: 2 }], // $0.02 / call
 })
 
-// 3. subscribe a customer (customerId is a customers-service ref — validated,
+// 3. subscribe a customer (customer_id is a customers-service ref — validated,
 //    name snapshotted). Opens a one-month billing period.
-const sub = await billing.createSubscription({ customerId: 'acct-42', planId: 'pro' })
+const sub = await billing.createSubscription({ customer_id: 'acct-42', plan_id: 'pro' })
 
 await billing.listSubscriptions({ status: 'active' })
 await billing.getSubscription(sub.id)
 
-// 4. meter usage — idempotent by transactionId (re-sending is a no-op)
-await billing.recordUsage({ subscriptionId: sub.id, metricCode: 'api_calls', quantity: 100, transactionId: 'req-1' })
-await billing.recordUsage({ subscriptionId: sub.id, metricCode: 'api_calls', quantity: 250, transactionId: 'req-2' })
-await billing.listUsage({ subscriptionId: sub.id })
+// 4. meter usage — idempotent by transaction_id (re-sending is a no-op)
+await billing.recordUsage({ subscription_id: sub.id, metric_code: 'api_calls', quantity: 100, transaction_id: 'req-1' })
+await billing.recordUsage({ subscription_id: sub.id, metric_code: 'api_calls', quantity: 250, transaction_id: 'req-2' })
+await billing.listUsage({ subscription_id: sub.id })
 
 // 5. rate the current period — base fee + Σ(aggregated usage × charge). No invoice.
 const rating = await billing.rateSubscription(sub.id)
-// → { baseAmountCents: 4900, lines: [{ metricCode: 'api_calls', quantity: 350, amountCents: 700 }], totalCents: 5600 }
+// → { base_amount_cents: 4900, lines: [{ metric_code: 'api_calls', quantity: 350, amount_cents: 700 }], total_cents: 5600 }
 
 // 6. close the period → finalized invoice (idempotent + resumable + locked).
-//    Re-running is safe: one invoice per subscription-period. --force closes the
+//    Re-running is safe: one invoice per subscription-period. `force` closes the
 //    current period even before it ends (a real cron omits it and closes on due).
-const report = await billing.closePeriods({ subscriptionId: sub.id, force: true })
-// → { locked: true, closed: [{ subscriptionShortId, invoiceNumber, totalCents, status: 'closed' }], skipped: [] }
+const report = await billing.closePeriods({ subscription_id: sub.id, force: true })
+// → { locked: true, closed: [{ subscription_short_id, invoice_number, total_cents, status: 'closed' }], skipped: [] }
 
 await billing.cancelSubscription(sub.id, 'downgraded')
 ```
@@ -62,7 +63,30 @@ await billing.cancelSubscription(sub.id, 'downgraded')
 Errors throw `BillingError` (`.status`, `.code`): `409 code_taken`,
 `400 unknown_metric` (charge/usage references a missing metric),
 `404 customer_not_found`, `404 plan_not_found`, `404 subscription_not_found`,
-`409 already_canceled`, `409 subscription_canceled` (usage on a canceled sub).
+`409 already_canceled`, `409 subscription_canceled` (usage on a canceled sub),
+`403 forbidden` with `permission` (the action org-service says the caller lacks: `billing.read`, `.subscribe`, `.meter`, `.configure`, `.close`).
+
+## Deprecated names (0.3 → 0.4)
+
+Until 0.4.0 the wire was camelCase. Every camelCase name the client exposed stays, **deprecated**, so a service that has not
+moved still builds and runs; they go when the last caller has moved (stripe-service, `apps/cli`).
+
+| Where | Old (deprecated) | New |
+|---|---|---|
+| options | `baseUrl`, `orgId` | `base_url`, `org_id` |
+| inputs (renamed to snake_case before sending; the new name wins when both are given) | `customerId`, `planId`, `baseAmountCents`, `metricCode`, `unitAmountCents` (in a plan's charges), `subscriptionId`, `transactionId` (`recordUsage`; `subscriptionId` also in `listUsage`), `providerRef`, `planCode`, `currentPeriodStart`, `currentPeriodEnd`, `cancelAtPeriodEnd`, `endedReason` (`reconcileProviderSubscription`), `subscriptionId`, `asOf`, `dueAt` (`closePeriods`) | the same in snake_case |
+| metric answers | `shortId`, `createdAt`, `updatedAt` | `short_id`, `created_at`, `updated_at` |
+| plan answers | `shortId`, `baseAmountCents`, `createdAt`, `updatedAt`; charges: `metricCode`, `unitAmountCents` | snake_case |
+| subscription answers | `shortId`, `customerId`, `customerName`, `planId`, `planCode`, `providerRef`, `cancelAtPeriodEnd`, `endedReason`, `currentPeriodStart`, `currentPeriodEnd`, `startedAt`, `createdAt`, `updatedAt` | snake_case |
+| usage answers | `subscriptionId`, `metricCode`, `transactionId`, `createdAt` | snake_case |
+| rating answers | `subscriptionId`, `planCode`, `periodStart`, `periodEnd`, `baseAmountCents`, `totalCents`; lines: `metricCode`, `unitAmountCents`, `amountCents` | snake_case |
+| close report entries | `subscriptionId`, `subscriptionShortId`, `invoiceId`, `invoiceNumber`, `totalCents` | snake_case |
+
+On answers the old names are **non-enumerable getters** of the snake_case field: `sub.planCode` reads, while
+`JSON.stringify(sub)` and `toEqual` see the snake_case object only. The types carry them `@deprecated`. Method names are
+unchanged. The GraphQL schema stays camelCase (that contract's own), with resolvers over the snake_case data.
+
+A client 0.4.0 needs **billing-service 0.4.0** (it sends and reads snake_case). Deploy the service first.
 
 ## CLI plugin
 
@@ -71,12 +95,37 @@ import { buildBillingCommand } from '@baseworks/billing/cli'
 
 program.addCommand(buildBillingCommand({ http, cliName: 'dtab' }))
 // dtab billing | bill
-//   metrics|metric        ls · create · get · update · archive
-//   plans|plan            ls · create (--base, --charge metric=cents) · get · update · archive
-//   subscriptions|subs    ls (--status) · create (--customer <ref> --plan <code>) · get · cancel
+//   metrics|metric        ls · create · get · update · delete
+//   plans|plan            ls · create (--base, --charge metric:price) · get · update · delete
+//   subscriptions|subs    ls (--status, --customer) · create (--customer <ref> --plan <code> [--collection]) · plan · get · cancel
 //   usage                 record (--subscription --metric --quantity --txn) · ls · rate
 //   close                 [--subscription <ref>] [--force] [--due-in <days>]
 ```
+
+## MCP tools
+
+`@baseworks/billing/mcp` exports `billingTools()`, the tools a model would use, for an MCP server built with
+`@baseworks/mcp` (`@modelcontextprotocol/sdk` is an optional peer dependency):
+
+```ts
+import { composeTools } from '@baseworks/mcp'
+import { billingTools } from '@baseworks/billing/mcp'
+
+composeTools(customersTools(), invoiceTools(), billingTools())
+// ctx.clients.billing is a BillingClient built from the realm token
+```
+
+| Tool | Access | Permission |
+|---|---|---|
+| `billing_list_metrics`, `billing_list_plans`, `billing_get_plan`, `billing_list_subscriptions`, `billing_get_subscription`, `billing_list_usage`, `billing_rate_subscription` | read | `billing.read` |
+| `billing_create_subscription`, `billing_change_plan`, `billing_cancel_subscription` | write | `billing.subscribe` |
+| `billing_record_usage` | write | `billing.meter` |
+| `billing_create_metric`, `billing_create_plan`, `billing_update_plan` | write | `billing.configure` |
+| `billing_close_periods` | write | `billing.close` |
+
+Each tool is a thin wrapper over the client, so it can never do what the API would refuse; `permission` is the name the
+service registered with org-service, used to hide a tool from somebody who may not use it. What only a payment provider
+may report has no tool.
 
 ## Service integration
 
@@ -85,11 +134,12 @@ import { PROJECTIONS, POLICIES } from '@baseworks/billing/projections'
 import { MetricEvents, PlanEvents, SubscriptionEvents, UsageEvents, CloseEvents } from '@baseworks/billing/events'
 ```
 
-Projections `metrics` → `read_metrics`, `plans` → `read_plans`,
+Payload fields are snake_case since 0.4.0; the projections fold the camelCase events written before it (foldbase reads a snake_case path from a
+camelCase payload). Projections `metrics` → `read_metrics`, `plans` → `read_plans`,
 `subscriptions` → `read_subscriptions`, `usage` → `read_usage`,
 `closes` → `read_closes`. Tenant = org id. Usage streams are keyed by
-`sha256(subscriptionId:transactionId)` and close markers by
-`sha256(close:subscriptionId:period)` — the read-model row collapses duplicates, so
+`sha256(subscription_id:transaction_id)` and close markers by
+`sha256(close:subscription_id:period)` — the read-model row collapses duplicates, so
 dedup (and one-invoice-per-period) holds even if two runs race.
 
 ## See also

@@ -16,7 +16,7 @@ info:
     - **Subscriptions** bind a customer to a plan and snapshot the plan code and
       currency, so changing a plan does not silently re-price a live
       subscription. They carry the current period.
-    - **Usage** is append-only and idempotent per `transactionId`: re-sending
+    - **Usage** is append-only and idempotent per `transaction_id`: re-sending
       one is a no-op rather than double-counting. There is no live counter and
       no single writer, which is what lets meters be written from anywhere.
 
@@ -31,14 +31,33 @@ info:
     short id — and this service asks org-service whether the caller is a member.
     The resolved org id is also the storage tenant.
 
-    Routes live at the service root; a gateway publishes them at
-    `/v1/billing/...` and strips that prefix (ADR-042 §4). `/v1` is also mounted
-    here for callers that predate the gateway.
+    **Who may do what is org-service's to say.** This service registers its
+    actions with org-service at boot (the app `billing`) and every route names
+    the one it needs: `billing.read`, `billing.subscribe`, `billing.meter`,
+    `billing.configure` (metrics and plans), `billing.close`. A credential that
+    only reads (a read-only API token, an agent or key with read access) is
+    refused the last four with `403 forbidden` and `permission`. A service token
+    may subscribe and meter, is refused the price list and the close, and alone
+    may report a payment provider's state. Until the registration has succeeded
+    everybody is refused; when org-service cannot be asked the answer is
+    `502 authz_unavailable`.
+
+    **Every field is snake_case** (workspace ADR 0003). Until 0.4.0 the names
+    were camelCase; a request body that still uses them (`customerId`, `planId`,
+    `baseAmountCents`, `metricCode`, `unitAmountCents`, `subscriptionId`,
+    `transactionId`, `providerRef`, `planCode`, `currentPeriodStart`,
+    `currentPeriodEnd`, `cancelAtPeriodEnd`, `endedReason`, `asOf`, `dueAt`) is
+    read the way it was meant, and answers are snake_case only.
+
+    **Mounts.** The API is under `/api`; a gateway publishes it at
+    `/v1/billing/...` replacing the `/v1/billing` prefix by `/api`. `/healthz` is
+    at the root only. The root and `/v1` mounts of the same routes still answer
+    for callers that predate this; they will go.
 
 servers:
   - url: https://example.com/v1/billing
     description: Behind a gateway
-  - url: http://127.0.0.1:3012
+  - url: http://127.0.0.1:3012/api
     description: Direct, for local development
 
 tags:
@@ -55,7 +74,7 @@ paths:
   /healthz:
     get:
       tags: [discovery]
-      summary: Liveness
+      summary: Liveness (at the service root, not under /api)
       security: []
       responses:
         "200": { description: ok }
@@ -88,7 +107,7 @@ paths:
                     type: array
                     items: { $ref: "#/components/schemas/Metric" }
         "400": { description: org_required — no X-Org-Id }
-        "403": { description: Not a member of this org }
+        "403": { description: "Not a member of this org, or the permission this route needs (`billing.read`, …) is missing: the body names it in `permission`" }
     post:
       tags: [metrics]
       summary: Define a meter
@@ -105,7 +124,7 @@ paths:
                 aggregation: { $ref: "#/components/schemas/Aggregation" }
                 unit: { type: string }
       responses:
-        "403": { description: "Not an org admin, or a service token — the price list and the close are an admin's" }
+        "403": { description: "Missing billing.configure / billing.close (a read-only credential, a member), or a service token — the price list and the close are an organization's decision" }
         "201":
           description: Created
           content:
@@ -130,14 +149,14 @@ paths:
       tags: [metrics]
       summary: Change a metric
       responses:
-        "403": { description: "Not an org admin, or a service token — the price list and the close are an admin's" }
+        "403": { description: "Missing billing.configure / billing.close (a read-only credential, a member), or a service token — the price list and the close are an organization's decision" }
         "200": { description: Changed }
         "404": { description: No such metric in this org }
     delete:
       tags: [metrics]
       summary: Archive a metric
       responses:
-        "403": { description: "Not an org admin, or a service token — the price list and the close are an admin's" }
+        "403": { description: "Missing billing.configure / billing.close (a read-only credential, a member), or a service token — the price list and the close are an organization's decision" }
         "204": { description: Archived }
         "404": { description: No such metric in this org }
 
@@ -175,12 +194,12 @@ paths:
                 name: { type: string }
                 currency: { type: string, minLength: 3, maxLength: 3 }
                 interval: { type: string, enum: [monthly] }
-                baseAmountCents: { type: integer, minimum: 0 }
+                base_amount_cents: { type: integer, minimum: 0 }
                 charges:
                   type: array
                   items: { $ref: "#/components/schemas/Charge" }
       responses:
-        "403": { description: "Not an org admin, or a service token — the price list and the close are an admin's" }
+        "403": { description: "Missing billing.configure / billing.close (a read-only credential, a member), or a service token — the price list and the close are an organization's decision" }
         "201": { description: Created }
         "400": { description: Malformed body }
         "404": { description: A charge names a metric that does not exist }
@@ -203,14 +222,14 @@ paths:
         plan code and currency when it began, so a change here does not re-price
         it retroactively.
       responses:
-        "403": { description: "Not an org admin, or a service token — the price list and the close are an admin's" }
+        "403": { description: "Missing billing.configure / billing.close (a read-only credential, a member), or a service token — the price list and the close are an organization's decision" }
         "200": { description: Changed }
         "404": { description: No such plan in this org }
     delete:
       tags: [plans]
       summary: Archive a plan
       responses:
-        "403": { description: "Not an org admin, or a service token — the price list and the close are an admin's" }
+        "403": { description: "Missing billing.configure / billing.close (a read-only credential, a member), or a service token — the price list and the close are an organization's decision" }
         "204": { description: Archived }
         "404": { description: No such plan in this org }
 
@@ -247,10 +266,10 @@ paths:
           application/json:
             schema:
               type: object
-              required: [customerId, planId]
+              required: [customer_id, plan_id]
               properties:
-                customerId: { type: string }
-                planId: { type: string }
+                customer_id: { type: string }
+                plan_id: { type: string }
                 collection:
                   type: string
                   enum: [invoice, provider]
@@ -260,13 +279,13 @@ paths:
                     a paid plan starts `incomplete` until the provider reports the
                     first payment. A free plan is `active` either way.
       responses:
-        "403": { description: "A viewer — this needs the member role (or a service token)" }
+        "403": { description: "Missing billing.subscribe / billing.meter (a viewer, a read-only credential) — a service token may" }
         "201": { description: Subscribed }
         "404": { description: customer_not_found, or no such plan }
         "409":
           description: |
             already_subscribed — the customer has a live subscription (incomplete,
-            active or past_due). The body names it in `subscriptionId`: change its
+            active or past_due). The body names it in `subscription_id`: change its
             plan, end it, or — when it is an unpaid attempt — send the customer to
             pay for that one. The one exception: from an active free plan, a paid
             plan with `collection: provider` opens `incomplete` beside it, and the
@@ -278,7 +297,7 @@ paths:
                 properties:
                   error: { type: string, example: already_subscribed }
                   message: { type: string }
-                  subscriptionId: { type: string }
+                  subscription_id: { type: string }
 
   /subscriptions/{ref}:
     parameters:
@@ -298,7 +317,7 @@ paths:
       summary: Cancel
       description: A canceled subscription is skipped by a period close.
       responses:
-        "403": { description: "A viewer — this needs the member role (or a service token)" }
+        "403": { description: "Missing billing.subscribe / billing.meter (a viewer, a read-only credential) — a service token may" }
         "200": { description: Canceled }
         "404": { description: No such subscription in this org }
         "409":
@@ -324,12 +343,12 @@ paths:
           application/json:
             schema:
               type: object
-              required: [planId]
+              required: [plan_id]
               properties:
-                planId: { type: string, description: Plan id, short id or code }
+                plan_id: { type: string, description: Plan id, short id or code }
       responses:
         "200": { description: Changed }
-        "403": { description: "A viewer — this needs the member role (or a service token)" }
+        "403": { description: "Missing billing.subscribe / billing.meter (a viewer, a read-only credential) — a service token may" }
         "404": { description: No such subscription, or plan_not_found }
         "409": { description: "already_canceled · managed_by_provider · conflict (retry)" }
 
@@ -340,7 +359,7 @@ paths:
       description: |
         Service token only — stripe-service calls it from a verified Stripe
         webhook. Idempotent: the same state twice records nothing the second
-        time. Links the subscription on first report (`providerRef` is fixed
+        time. Links the subscription on first report (`provider_ref` is fixed
         from then on), then follows plan, period, cancel-at-period-end and
         status (`active` ⇄ `past_due`, or `canceled`). A canceled subscription
         does not come back.
@@ -364,7 +383,7 @@ paths:
                     type: array
                     items: { type: string }
                     description: The events recorded — empty when nothing differed
-        "403": { description: Not a service token }
+        "403": { description: "Not a service token — only a payment provider's service reports its state; no permission names it" }
         "404": { description: No such subscription }
         "409": { description: "not_provider_collected · provider_ref_mismatch · already_canceled · conflict (retry)" }
         "422": { description: plan_not_found — the provider names a plan code this org does not have }
@@ -409,7 +428,7 @@ paths:
       tags: [usage]
       summary: Record a reading
       description: |
-        Idempotent per `transactionId`: the id is hashed into the stream, so
+        Idempotent per `transaction_id`: the id is hashed into the stream, so
         re-sending one is a no-op rather than double-counting. Choose an id that
         identifies the event in the system producing it.
       requestBody:
@@ -418,14 +437,14 @@ paths:
           application/json:
             schema:
               type: object
-              required: [subscriptionId, metricCode, quantity, transactionId]
+              required: [subscription_id, metric_code, quantity, transaction_id]
               properties:
-                subscriptionId: { type: string }
-                metricCode: { type: string }
+                subscription_id: { type: string }
+                metric_code: { type: string }
                 quantity: { type: number, minimum: 0 }
-                transactionId: { type: string }
+                transaction_id: { type: string }
       responses:
-        "403": { description: "A viewer — this needs the member role (or a service token)" }
+        "403": { description: "Missing billing.subscribe / billing.meter (a viewer, a read-only credential) — a service token may" }
         "201": { description: Recorded — or the reading this id already made }
         "400": { description: Malformed body }
         "404": { description: No such subscription, or no such metric }
@@ -457,12 +476,12 @@ paths:
             schema:
               type: object
               properties:
-                subscriptionId: { type: string }
+                subscription_id: { type: string }
                 force: { type: boolean }
-                asOf: { type: integer }
-                dueAt: { type: integer }
+                as_of: { type: integer }
+                due_at: { type: integer }
       responses:
-        "403": { description: "Not an org admin, or a service token — the price list and the close are an admin's" }
+        "403": { description: "Missing billing.configure / billing.close (a read-only credential, a member), or a service token — the price list and the close are an organization's decision" }
         "200":
           description: What was closed and what was skipped
           content:
@@ -477,7 +496,7 @@ paths:
                     type: array
                     items: { $ref: "#/components/schemas/CloseResult" }
         "404": { description: No such subscription in this org }
-        "502": { description: invoice-service could not be reached }
+        "502": { description: "invoice-service could not be reached, or authz_unavailable: org-service could not be asked" }
 
 components:
   securitySchemes:
@@ -498,44 +517,44 @@ components:
       type: object
       properties:
         id: { type: string }
-        shortId: { type: string }
+        short_id: { type: string }
         code: { type: string }
         name: { type: string }
         aggregation: { $ref: "#/components/schemas/Aggregation" }
         unit: { type: [string, "null"] }
-        createdAt: { type: integer }
+        created_at: { type: integer }
 
     Charge:
       type: object
-      required: [metricCode, unitAmountCents]
+      required: [metric_code, unit_amount_cents]
       properties:
-        metricCode: { type: string }
-        unitAmountCents: { type: integer, minimum: 0 }
+        metric_code: { type: string }
+        unit_amount_cents: { type: integer, minimum: 0 }
 
     Plan:
       type: object
       properties:
         id: { type: string }
-        shortId: { type: string }
+        short_id: { type: string }
         code: { type: string }
         name: { type: string }
         currency: { type: string }
         interval: { type: string }
-        baseAmountCents: { type: integer }
+        base_amount_cents: { type: integer }
         charges:
           type: array
           items: { $ref: "#/components/schemas/Charge" }
-        createdAt: { type: integer }
+        created_at: { type: integer }
 
     Subscription:
       type: object
       properties:
         id: { type: string }
-        shortId: { type: string }
-        customerId: { type: string }
-        customerName: { type: [string, "null"] }
-        planId: { type: string }
-        planCode:
+        short_id: { type: string }
+        customer_id: { type: string }
+        customer_name: { type: [string, "null"] }
+        plan_id: { type: string }
+        plan_code:
           type: string
           description: Snapshotted when the subscription began.
         currency: { type: string }
@@ -552,69 +571,69 @@ components:
             Who collects: `invoice` — this service, at period close; `provider` —
             a payment provider (stripe-service), which reports back.
         provider: { type: [string, "null"], description: "The payment provider collecting it (`stripe`), once linked" }
-        providerRef: { type: [string, "null"], description: "The provider's own id for it (Stripe `sub_…`), once linked" }
-        cancelAtPeriodEnd: { type: boolean, description: Asked to stop at the end of the period; still active until then }
-        endedReason: { type: [string, "null"], description: "Why it ended — the cancel reason, `upgraded`, `checkout_expired`, …" }
-        currentPeriodStart: { type: integer }
-        currentPeriodEnd: { type: integer }
-        createdAt: { type: integer }
+        provider_ref: { type: [string, "null"], description: "The provider's own id for it (Stripe `sub_…`), once linked" }
+        cancel_at_period_end: { type: boolean, description: Asked to stop at the end of the period; still active until then }
+        ended_reason: { type: [string, "null"], description: "Why it ended — the cancel reason, `upgraded`, `checkout_expired`, …" }
+        current_period_start: { type: integer }
+        current_period_end: { type: integer }
+        created_at: { type: integer }
 
     ProviderSubscriptionState:
       type: object
       description: |
         A payment provider's whole current view of a subscription. Not a change:
         billing compares it with what it has and records only what differs.
-      required: [provider, providerRef, status, planCode, currentPeriodStart, currentPeriodEnd, cancelAtPeriodEnd]
+      required: [provider, provider_ref, status, plan_code, current_period_start, current_period_end, cancel_at_period_end]
       properties:
         provider: { type: string, example: stripe }
-        providerRef: { type: string, example: sub_1Q2w3E }
+        provider_ref: { type: string, example: sub_1Q2w3E }
         status: { type: string, enum: [active, past_due, canceled] }
-        planCode: { type: string, description: A plan code of this org }
-        currentPeriodStart: { type: integer }
-        currentPeriodEnd: { type: integer }
-        cancelAtPeriodEnd: { type: boolean }
-        endedReason: { type: string, description: "Recorded as the reason when status is canceled (default `provider_canceled`)" }
+        plan_code: { type: string, description: A plan code of this org }
+        current_period_start: { type: integer }
+        current_period_end: { type: integer }
+        cancel_at_period_end: { type: boolean }
+        ended_reason: { type: string, description: "Recorded as the reason when status is canceled (default `provider_canceled`)" }
 
     UsageEvent:
       type: object
       properties:
         id: { type: string }
-        subscriptionId: { type: string }
-        metricCode: { type: string }
+        subscription_id: { type: string }
+        metric_code: { type: string }
         quantity: { type: number }
-        transactionId: { type: string }
+        transaction_id: { type: string }
         period: { type: integer }
-        createdAt: { type: integer }
+        created_at: { type: integer }
 
     Rating:
       type: object
       properties:
-        subscriptionId: { type: string }
-        planCode: { type: string }
+        subscription_id: { type: string }
+        plan_code: { type: string }
         currency: { type: string }
         period: { type: integer }
-        baseAmountCents: { type: integer }
+        base_amount_cents: { type: integer }
         lines:
           type: array
           items:
             type: object
             properties:
-              metricCode: { type: string }
+              metric_code: { type: string }
               aggregation: { $ref: "#/components/schemas/Aggregation" }
               quantity: { type: number }
-              unitAmountCents: { type: integer }
-              amountCents: { type: integer }
-        totalCents: { type: integer }
+              unit_amount_cents: { type: integer }
+              amount_cents: { type: integer }
+        total_cents: { type: integer }
 
     CloseResult:
       type: object
       properties:
-        subscriptionId: { type: string }
-        subscriptionShortId: { type: string }
+        subscription_id: { type: string }
+        subscription_short_id: { type: string }
         period: { type: integer }
-        invoiceId: { type: [string, "null"] }
-        invoiceNumber: { type: [integer, "null"] }
-        totalCents: { type: integer }
+        invoice_id: { type: [string, "null"] }
+        invoice_number: { type: [integer, "null"] }
+        total_cents: { type: integer }
         currency: { type: string }
         status: { type: string, enum: [closed, already-closed, skipped] }
         reason: { type: [string, "null"] }

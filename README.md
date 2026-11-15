@@ -7,23 +7,28 @@ customer, resolved + validated against customers-service.
 - **Client / CLI**: [`@baseworks/billing`](./clients/ts) (npm).
 - **Runtime**: Hono + `@baseworks/sdk` over the shared foldbase.
 
+**In the local realm:** port 3012, published by the gateway at `/v1/billing`.
+From the workspace root: `just start billing` · `just logs billing` · `just restart billing`.
+See the workspace [README](../../README.md) for the whole map and
+[AGENTS.md](../../AGENTS.md) for the rules every service here follows.
+
 ## Model
 
 Three domains, all per-org, all with unique codes:
 
 - **Metrics** — billable meters (`aggregation`: `count | sum | max`, a `unit`).
-- **Plans** — a `currency`, a `monthly` interval, a `baseAmountCents`, and a list of
-  per-metric **charges** (`unitAmountCents`, integer cents). Charges reference metric
+- **Plans** — a `currency`, a `monthly` interval, a `base_amount_cents`, and a list of
+  per-metric **charges** (`unit_amount_cents`, integer cents). Charges reference metric
   codes that must exist.
-- **Subscriptions** — bind a customer to a plan. Snapshot `planCode` + `currency` and
-  a **billing period** (`currentPeriodStart → currentPeriodEnd`, one calendar month).
+- **Subscriptions** — bind a customer to a plan. Snapshot `plan_code` + `currency` and
+  a **billing period** (`current_period_start → current_period_end`, one calendar month).
   Status `active → canceled`.
 - **Usage** — append-only metering (ADR-011). Each event is its own stream keyed by
-  `sha256(subscriptionId:transactionId)`, so re-sending a `transactionId` is an
+  `sha256(subscription_id:transaction_id)`, so re-sending a `transaction_id` is an
   idempotent no-op — no live counter, no single-writer. **Rating** aggregates usage
   per (subscription, metric, period) using the metric's aggregation and rates it
   against the plan's charges.
-- **Period close** — `POST /v1/close` walks due active subscriptions; for each period
+- **Period close** — `POST /api/close` walks due active subscriptions; for each period
   with no close marker yet it rates → creates + finalizes an invoice (invoice-service)
   → records a **`PeriodClosed`** marker (deterministic stream = `sha256(close:sub:period)`)
   → advances the subscription's period. **Idempotent + resumable** (re-runnable → one
@@ -31,26 +36,44 @@ Three domains, all per-org, all with unique codes:
 
 Money is **integer cents** everywhere.
 
-## REST surface
+## Surfaces
 
-`Authorization: Bearer <identity-jwt>` + `X-Org-Id: <org>`.
+The mounts follow the workspace ADR 0003:
 
-| Method | Path | |
+| Mount | What |
+|---|---|
+| `/api` | The API, discovery (`/api/.well-known/service`) and the contract (`/api/openapi.yaml`). A gateway publishes it at `/v1/billing`, replacing that prefix with `/api`. |
+| `/healthz` | Liveness, at the root only. |
+| `/ui`, `/_` | Not mounted: this service has no pages and no service-to-service routes yet. |
+| `/` and `/v1` | **Legacy aliases** of the same routes, with the same gates, for callers that predate `/api` (stripe-service through the published client, a gateway that strips `/v1/billing` without adding `/api`). They go once every caller names `/api`. |
+
+`Authorization: Bearer <realm token | bwt_ API token>` + `X-Org-Id: <org>` (an id, a slug or a short id). Paths below are
+under `/api`.
+
+| Method | Path | Needs |
 |---|---|---|
-| `GET/POST` | `/metrics` | list / create |
-| `GET/PATCH/DELETE` | `/metrics/:ref` | one metric |
-| `GET/POST` | `/plans` | list / create |
-| `GET/PATCH/DELETE` | `/plans/:ref` | one plan |
-| `GET` | `/subscriptions` | list (`?status`, `?customer=<id / short id / external id>`) |
-| `GET` | `/subscriptions/:ref` | one subscription |
-| `POST` | `/subscriptions` | subscribe a customer to a plan (`collection: invoice \| provider`); one live subscription per customer |
-| `POST` | `/subscriptions/:ref/plan` | move an invoice-collected subscription to another plan |
-| `POST` | `/subscriptions/:ref/cancel` | cancel (a provider-linked one ends at the provider) |
-| `PUT` | `/subscriptions/:ref/provider` | a payment provider reports its state (service token only; idempotent) |
-| `GET` | `/subscriptions/:ref/rating` | rate the period (`?period`) — base + usage, no invoice |
-| `GET` | `/usage` | list usage (`?subscription`, `?period`) |
-| `POST` | `/usage` | record a usage event (idempotent by `transactionId`) |
-| `POST` | `/close` | close due periods → invoices (`{subscriptionId?, force?, asOf?, dueAt?}`) |
+| `GET` | `/metrics`, `/metrics/:ref` | `billing.read` |
+| `POST` | `/metrics` | `billing.configure` — define a meter |
+| `PATCH/DELETE` | `/metrics/:ref` | `billing.configure` |
+| `GET` | `/plans`, `/plans/:ref` | `billing.read` |
+| `POST` | `/plans` | `billing.configure` |
+| `PATCH/DELETE` | `/plans/:ref` | `billing.configure` |
+| `GET` | `/subscriptions` | `billing.read` — list (`?status`, `?customer=<id / short id / external id>`) |
+| `GET` | `/subscriptions/:ref` | `billing.read` |
+| `POST` | `/subscriptions` | `billing.subscribe` — subscribe a customer to a plan (`collection: invoice \| provider`); one live subscription per customer |
+| `POST` | `/subscriptions/:ref/plan` | `billing.subscribe` — move an invoice-collected subscription to another plan |
+| `POST` | `/subscriptions/:ref/cancel` | `billing.subscribe` — cancel (a provider-linked one ends at the provider) |
+| `PUT` | `/subscriptions/:ref/provider` | a payment provider's **service token only**, no permission names it; idempotent |
+| `GET` | `/subscriptions/:ref/rating` | `billing.read` — rate the period (`?period`): base + usage, no invoice |
+| `GET` | `/usage` | `billing.read` — list usage (`?subscription`, `?period`) |
+| `POST` | `/usage` | `billing.meter` — record a usage event (idempotent by `transaction_id`) |
+| `POST` | `/close` | `billing.close` — close due periods → invoices (`{subscription_id?, force?, as_of?, due_at?}`) |
+
+Every field is **snake_case** (`short_id`, `customer_id`, `plan_id`, `base_amount_cents`, `metric_code`,
+`unit_amount_cents`, `current_period_end`, `transaction_id`, …). A request body that still uses the old camelCase names
+(`customerId`, `planId`, `baseAmountCents`, `metricCode`, `unitAmountCents`, `subscriptionId`, `transactionId`,
+`providerRef`, `planCode`, `currentPeriodStart`, `currentPeriodEnd`, `cancelAtPeriodEnd`, `endedReason`, `asOf`, `dueAt`)
+is read the way it was meant; answers are snake_case only. The contract is [`openapi.yaml`](./openapi.yaml).
 
 ## The org is resolved, not taken at its word
 
@@ -77,7 +100,7 @@ reports back, it never creates one.
 - `collection: invoice` (default) — active at once, billed by `POST /close`.
 - `collection: provider` — a paid plan starts `incomplete`; stripe-service
   opens the checkout for it and, on Stripe's webhooks, calls
-  `PUT /subscriptions/:ref/provider` with the whole current state (linked,
+  `PUT /api/subscriptions/:ref/provider` with the whole current state (linked,
   plan, period, cancel-at-period-end, `active` ⇄ `past_due`, `canceled`).
   Billing records only what differs. The close skips these
   (`provider_collected`), and once linked their plan and end change at the
@@ -91,26 +114,83 @@ reports back, it never creates one.
 
 ## Who may do what
 
-| | viewer | member | admin / owner | service token |
-|---|---|---|---|---|
-| Read anything | ✓ | ✓ | ✓ | ✓ |
-| Subscribe, cancel, record usage | | ✓ | ✓ | ✓ |
-| Metrics and plans (create, change, archive) | | | ✓ | |
-| Close periods (`POST /close`) | | | ✓ | |
+This service decides nothing by role. At boot it tells org-service what its actions ask for (the app `billing`,
+`POST /_/apps/register`, retried in the background; until it succeeds everybody is refused), and for each request it
+asks org-service, with the caller's own token, which of them the caller has in that organization. Each route names the
+one it needs; no route is open by default, and when org-service cannot be asked the answer is `502 authz_unavailable`, not
+yes. A permission answer is remembered for a few seconds **per credential** (`credentialKey(principal)`), never per person:
+the same person's session, read-only token and agent get different answers.
 
-The price list and turning a period into invoices are the seller's own
-decisions, taken by a person who administers the org. Subscribing and metering
-are the day-to-day writes an integration makes on the seller's behalf.
-Refused calls answer `403 forbidden`.
+| Action | Minimum role | Access | For |
+|---|---|---|---|
+| `billing.read` | viewer | read | reading metrics, plans, subscriptions, usage and ratings |
+| `billing.subscribe` | member | write | subscribing a customer, changing a plan, canceling |
+| `billing.meter` | member | write | recording usage |
+| `billing.configure` | admin | write | the price list: creating, changing and archiving metrics and plans |
+| `billing.close` | admin | write | closing periods into invoices |
+
+A read-only credential (a read-only API token, an agent or key with read access) can read and never write.
+
+A **service token** is a plane caller acting as itself (stripe-service): it is not asked about. It may subscribe and meter
+(`service: true`), it is **refused the price list and the close** with `403 forbidden` naming the permission (they are an
+organization's own decisions, `permit(org, action, { service: false })`), and it alone may report a payment provider's
+state on `PUT /api/subscriptions/:ref/provider`. Which services may do what is otherwise not narrowed yet.
+
+Who is acting is on every event: each emit carries the audit envelope of the request (`auditOf(c, { org_id })`), and the
+event's `actor` is `user:<id>`, `agent:<name>@<handle>`, `machine:<key>@<org>` or `service:<name>`.
+
+## Customers and invoices
+
+A subscription references a customer. On create (and on `GET /subscriptions?customer=`) the reference (id, short id or
+external id) is resolved against customers-service with `@baseworks/customers` (snake_case options). Closing a period
+raises its invoice at invoice-service with `@baseworks/invoice` (`customer_id`, `lines[].unit_price_cents`, `due_at`): a
+draft, then a finalize. Both calls **forward the request's realm token** and the organization it resolved: an API token never
+travels past this service. Needs `@baseworks/invoice` 0.3.0 / invoice-service 0.3.0 (snake_case).
 
 ## Env
 
-`FOLDBASE_SERVICE_URL`, `ORG_SERVICE_URL`, `CUSTOMERS_SERVICE_URL`,
-`INVOICE_SERVICE_URL`, `JWT_SECRET`, `PORT` (default 3000). Optional `KV_CACHE_URL`
-(`redis://…`) enables the period-close lock — absent, close still runs (marker
-idempotency holds), just without the extra guard.
+| Variable | |
+|---|---|
+| `FOLDBASE_SERVICE_URL` | the shared foldbase |
+| `ORG_SERVICE_URL` | org-service's own address (membership, permissions, registration) |
+| `CUSTOMERS_SERVICE_URL` | customers-service (its `/` mount or `/api`) |
+| `INVOICE_SERVICE_URL` | invoice-service (its `/` mount or `/api`) |
+| `AUTH_URL` | auth-service's API: accepts `bwt_` API tokens (the exchange) and gives this service its own token to register with |
+| `BILLING_SERVICE_CLIENT_ID` | the name it registers as; default `billing` |
+| `BILLING_SERVICE_CLIENT_SECRET` | its secret at auth-service (`AUTH_SERVICE_CLIENTS`); without it the service cannot register and everybody is refused |
+| `BILLING_PERMISSION_CACHE_SECONDS` | how long a permission answer is kept; default 15 |
+| `APP_PUBLIC_URL` | the origin it tells org-service it lives at (optional) |
+| `KV_CACHE_URL` / `BILLING_KV_BINDING` | optional `redis://…` cache for the period-close lock — absent, close still runs (marker idempotency holds), just without the extra guard |
+| `JWT_SECRET` | only in a realm still on the shared secret |
+| `PORT` | default 3000 |
+
+## Stored events
+
+Payload fields are snake_case since 0.4.0 (`customer_id`, `base_amount_cents`, `short_id`, `current_period_end`, …), and so
+are the charges inside a plan's `charges` JSON (`metric_code`, `unit_amount_cents`). Events written before are camelCase and
+stay so in the log: foldbase reads a snake_case path from a camelCase payload, and the store reads old charges. **A release
+that writes snake_case cannot be rolled back**: 0.3.x reads the new events as if their fields were missing. Deploy it after
+foldbase 0.5.1 (the version with the fallback), after org-service (which must know how to register apps) and after
+invoice-service 0.3.0 (the period close sends it snake_case).
+
+## MCP tools
+
+`@baseworks/billing/mcp` exports `billingTools()` for an MCP server built with `@baseworks/mcp` (`billing_list_metrics`,
+`billing_list_plans`, `billing_get_plan`, `billing_list_subscriptions`, `billing_get_subscription`, `billing_list_usage`,
+`billing_rate_subscription`, `billing_create_subscription`, `billing_change_plan`, `billing_cancel_subscription`,
+`billing_record_usage`, `billing_create_metric`, `billing_create_plan`, `billing_update_plan`, `billing_close_periods`). See
+the [client README](./clients/ts/README.md). mcp-service has not composed them yet.
+
+## Tests
+
+`pnpm test`: the principal matrix (every write route × every kind of principal, refused writes store nothing), the audit
+envelope per kind, old-shaped events beside new ones, the surfaces and permission cache, the source grep, and
+`src/__tests__/e2e/realm.e2e.test.ts`: real auth, iam, org, customers and invoice in one process.
 
 ## Run
 
-Runs inside the local plane ([`infra/local`](../../infra/local)). Image via justfile:
-`just build-docker <tag>` → `ghcr.io/dotlabshq/billing-service:<tag>`.
+From the workspace root: `just start billing` (see the workspace
+[README](../../README.md)). A container image is built with this repo's own
+justfile — `just build-docker <tag>` → `ghcr.io/dotlabshq/billing-service:<tag>` — but the
+local cluster manifests in `deploy/local` do not carry this service yet; only
+auth, org and iam are published there.
