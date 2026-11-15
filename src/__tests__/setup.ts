@@ -2,7 +2,8 @@ import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { randomUUID } from 'node:crypto'
 import { FoldBase } from '@baseworks/foldbase'
-import { signHs256Jwt } from '@baseworks/auth/jwt'
+import { parseJwtPayload, signHs256Jwt } from '@baseworks/auth/jwt'
+import { BILLING_ACTIONS, type BillingAction } from '../lib/org.js'
 // The foldbase conformance harness boots the Go binary as a private sibling.
 // @ts-expect-error — plain ESM helper, no types
 import { bootServer, signJwt } from '../../../foldbase/conformance/harness.mjs'
@@ -51,60 +52,85 @@ export function makeServiceToken(name = 'svc'): string {
   return signHs256Jwt({ sub: name, type: 'service' }, JWT_SECRET, 3600)
 }
 
-/**
- * Stand in for org-service, the PDP.
- *
- * Every request here asks it whether the caller is a member, so a test that did
- * not answer that question would be testing nothing but a 502. `roles` maps an
- * org id to what the PDP says; anything absent answers `none`, which is how a
- * non-member looks.
- */
-/** Every invoice this service raised while a test ran. */
-export const invoicesRaised: { customerId: string; currency: string; lines: unknown[] }[] = []
+/** What a role is allowed by this service's manifest, the way org-service would answer. */
+const READ = ['billing.read']
+const MEMBER = [...READ, 'billing.subscribe', 'billing.meter']
+const ADMIN = [...MEMBER, 'billing.configure', 'billing.close']
+const BY_ROLE: Record<string, string[]> = { viewer: READ, member: MEMBER, admin: ADMIN, owner: ADMIN }
+
+/** Every invoice this service raised while a test ran (the body invoice-service received). */
+export const invoicesRaised: { customer_id: string; currency: string; lines: unknown[] }[] = []
+
+export interface FakeOrgOptions {
+  /** false: the app's manifest is not registered, so nobody is allowed anything. */
+  registered?: boolean
+  /** true: `/authz/permissions` fails, as when org-service is down mid-request. */
+  permissionsDown?: boolean
+}
+
+/** What the fake saw on the wire: how many permission questions, and the headers each downstream call carried. */
+export interface FakeCalls {
+  permissions: number
+  customers: Array<{ auth: string | null; org: string | null }>
+  invoices: Array<{ url: string; auth: string | null; org: string | null }>
+}
 
 /**
- * Stand in for the three services this one calls: org-service (the PDP),
- * customers-service (a subscription binds a customer) and invoice-service
+ * Stand in for the three services this one calls: org-service (the PDP: who is a member, and which of this
+ * service's actions they may do), customers-service (a subscription binds a customer) and invoice-service
  * (closing a period raises an invoice).
  *
- * `customers` maps a reference to the customer it resolves to; anything absent
- * answers 404, which is how a subscription for nobody is refused. Invoices are
- * recorded in `invoicesRaised` so a test can assert that a close raised exactly
- * one — the property the close marker exists to guarantee.
+ * `roles` maps an org id to what the PDP says; anything absent answers `none`, which is how a non-member looks.
+ * `customers` maps a reference to the customer it resolves to; anything absent answers 404, which is how a
+ * subscription for nobody is refused. Invoices are recorded in `invoicesRaised` so a test can assert that a close
+ * raised exactly one — the property the close marker exists to guarantee. `calls` lists the Authorization header
+ * each downstream request carried: what a service forwards is the realm token, never the raw header.
  */
 export function fakeOrgService(
   roles: Record<string, string>,
   aliases: Record<string, string> = {},
   customers: Record<string, { id: string; name: string }> = {},
+  o: FakeOrgOptions = {},
 ) {
   invoicesRaised.length = 0
   const realFetch = globalThis.fetch
+  const answer = (body: unknown, status = 200) =>
+    new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
+  const calls: FakeCalls = { permissions: 0, customers: [], invoices: [] }
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input)
     if (url.startsWith('http://invoice.test')) {
+      const h = new Headers(init?.headers)
+      calls.invoices.push({ url, auth: h.get('authorization'), org: h.get('x-org-id') })
       // Raising an invoice is two calls: draft it, then finalize it. Only the
       // draft is a new invoice; counting both would make one close look like two.
       if (/\/invoices\/[^/]+\/finalize$/.test(url)) {
         const n = invoicesRaised.length
-        return new Response(
-          JSON.stringify({ invoice: { id: `inv_${n}`, shortId: `sh${n}`, number: n, status: 'finalized' } }),
-          { status: 200, headers: { 'content-type': 'application/json' } },
-        )
+        return answer({ invoice: { id: `inv_${n}`, short_id: `sh${n}`, number: n, status: 'finalized' } })
       }
-      const body = JSON.parse(String(init?.body ?? '{}')) as { customerId: string; currency: string; lines: unknown[] }
+      const body = JSON.parse(String(init?.body ?? '{}')) as { customer_id: string; currency: string; lines: unknown[] }
       invoicesRaised.push(body)
       const n = invoicesRaised.length
-      return new Response(
-        JSON.stringify({ invoice: { id: `inv_${n}`, shortId: `sh${n}`, number: n, status: 'draft' } }),
-        { status: 201, headers: { 'content-type': 'application/json' } },
-      )
+      return answer({ invoice: { id: `inv_${n}`, short_id: `sh${n}`, number: n, status: 'draft' } }, 201)
     }
     if (url.startsWith('http://customers.test')) {
+      const h = new Headers(init?.headers)
+      calls.customers.push({ auth: h.get('authorization'), org: h.get('x-org-id') })
       const ref = decodeURIComponent(url.split('/customers/')[1] ?? '')
       const found = customers[ref]
-      return found
-        ? new Response(JSON.stringify({ customer: found }), { status: 200, headers: { 'content-type': 'application/json' } })
-        : new Response(JSON.stringify({ error: 'not_found' }), { status: 404, headers: { 'content-type': 'application/json' } })
+      return found ? answer({ customer: found }) : answer({ error: 'not_found' }, 404)
+    }
+    if (url.includes('/authz/permissions')) {
+      calls.permissions++
+      if (o.permissionsDown) return answer({ error: 'internal' }, 500)
+      const asked = JSON.parse(String(init?.body ?? '{}')) as { app: string; scope_id: string }
+      const role = roles[asked.scope_id] ?? 'none'
+      let permissions = o.registered === false ? [] : BY_ROLE[role] ?? []
+      // org-service holds a read-only credential (`access: ['read']`) to the actions that only read.
+      const bearer = new Headers(init?.headers).get('authorization')?.replace(/^Bearer /, '') ?? ''
+      const access = (parseJwtPayload(bearer) as { access?: string[] } | null)?.access
+      if (access && !access.includes('write')) permissions = permissions.filter((p) => BILLING_ACTIONS[p as BillingAction].access === 'read')
+      return answer({ app: asked.app, scope_id: asked.scope_id, role, permissions })
     }
     if (!url.includes('/authz/role')) return realFetch(input as never, init)
     const named = new URL(url).searchParams.get('scope') ?? ''
@@ -112,15 +138,10 @@ export function fakeOrgService(
     // scope it landed on. `aliases` is how a test says "this slug is that org".
     const scope = aliases[named] ?? named
     const role = roles[scope] ?? 'none'
-    const body = role === 'none'
-      ? { role: 'none' }
-      : { role, via: { scope_id: scope, scope_kind: 'org' } }
-    return new Response(JSON.stringify(body), {
-      status: 200,
-      headers: { 'content-type': 'application/json' },
-    })
+    return answer(role === 'none' ? { role: 'none' } : { role, via: { scope_id: scope, scope_kind: 'org' } })
   }) as typeof fetch
-  return () => { globalThis.fetch = realFetch }
+  const restore = () => { globalThis.fetch = realFetch }
+  return Object.assign(restore, { calls })
 }
 
 /**
@@ -130,6 +151,8 @@ export function fakeOrgService(
 export async function makeTestApp(fb: TestFoldBase, orgId: string) {
   const client = new FoldBase({ baseUrl: fb.base, token: fb.svcToken, tenant: 'unused' })
   await registerDefinitions(client)
+  // No answer is remembered between requests: each test sets its own org-service.
+  process.env['BILLING_PERMISSION_CACHE_SECONDS'] = '0'
   const app = createApp(client, {
     orgBaseUrl: 'http://org.test',
     customersBaseUrl: 'http://customers.test',

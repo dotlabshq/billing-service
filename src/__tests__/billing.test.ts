@@ -4,20 +4,20 @@ import {
 } from './setup.js'
 
 type App = Awaited<ReturnType<typeof makeTestApp>>
-type Metric = { id: string; shortId: string; code: string; aggregation: string }
-type Plan = { id: string; shortId: string; code: string; currency: string; baseAmountCents: number }
+type Metric = { id: string; short_id: string; code: string; aggregation: string }
+type Plan = { id: string; short_id: string; code: string; currency: string; base_amount_cents: number }
 type Sub = {
-  id: string; shortId: string; customerId: string; customerName: string | null
-  planCode: string; currency: string; status: string; collection: string
-  provider: string | null; providerRef: string | null
-  cancelAtPeriodEnd: boolean; endedReason: string | null
-  currentPeriodStart: number; currentPeriodEnd: number
+  id: string; short_id: string; customer_id: string; customer_name: string | null
+  plan_code: string; currency: string; status: string; collection: string
+  provider: string | null; provider_ref: string | null
+  cancel_at_period_end: boolean; ended_reason: string | null
+  current_period_start: number; current_period_end: number
 }
-type Rating = { totalCents: number; baseAmountCents: number; lines: { metricCode: string; quantity: number; amountCents: number }[] }
+type Rating = { total_cents: number; base_amount_cents: number; lines: { metric_code: string; quantity: number; amount_cents: number }[] }
 type CloseReport = {
   report: {
     locked: boolean
-    closed: { status: string; totalCents: number; invoiceNumber: number | null }[]
+    closed: { status: string; total_cents: number; invoice_number: number | null }[]
     skipped: { status: string; reason: string | null }[]
   }
 }
@@ -41,17 +41,17 @@ async function scaffold(over: { base?: number; rate?: number; agg?: string } = {
   await app.post('/metrics', { code: 'api_calls', name: 'API calls', aggregation: over.agg ?? 'sum', unit: 'call' })
   const { plan } = await json<{ plan: Plan }>(await app.post('/plans', {
     code: 'standard', name: 'Standard', currency: 'EUR',
-    baseAmountCents: over.base ?? 5000,
-    charges: [{ metricCode: 'api_calls', unitAmountCents: over.rate ?? 2 }],
+    base_amount_cents: over.base ?? 5000,
+    charges: [{ metric_code: 'api_calls', unit_amount_cents: over.rate ?? 2 }],
   }))
   const { subscription } = await json<{ subscription: Sub }>(
-    await app.post('/subscriptions', { customerId: 'cus_1', planId: plan.id }),
+    await app.post('/subscriptions', { customer_id: 'cus_1', plan_id: plan.id }),
   )
   return { plan, subscription }
 }
 
-const meter = (subscriptionId: string, quantity: number, transactionId: string) =>
-  app.post('/usage', { subscriptionId, metricCode: 'api_calls', quantity, transactionId })
+const meter = (subscription_id: string, quantity: number, transaction_id: string) =>
+  app.post('/usage', { subscription_id, metric_code: 'api_calls', quantity, transaction_id })
 
 beforeAll(async () => { fb = await bootTestFoldBase() }, 30_000)
 afterAll(async () => { await fb.stop() })
@@ -104,10 +104,10 @@ describe('who may do what', () => {
   it('a service token may subscribe, cancel and meter, but not set prices or close', async () => {
     const { plan } = await scaffold()
     const token = makeServiceToken('stripe-service')
-    const res = await app.post('/subscriptions', { customerId: 'cus_2', planId: plan.id }, { token })
+    const res = await app.post('/subscriptions', { customer_id: 'cus_2', plan_id: plan.id }, { token })
     expect(res.status).toBe(201)
     const { subscription } = await json<{ subscription: Sub }>(res)
-    expect((await app.post('/usage', { subscriptionId: subscription.id, metricCode: 'api_calls', quantity: 1, transactionId: 't1' }, { token })).status).toBe(201)
+    expect((await app.post('/usage', { subscription_id: subscription.id, metric_code: 'api_calls', quantity: 1, transaction_id: 't1' }, { token })).status).toBe(201)
     expect((await app.post(`/subscriptions/${subscription.id}/cancel`, {}, { token })).status).toBe(200)
 
     expect((await app.post('/plans', { code: 'p', name: 'P', currency: 'EUR' }, { token })).status).toBe(403)
@@ -118,7 +118,7 @@ describe('who may do what', () => {
     const { plan } = await scaffold()
     restoreOrg(); restoreOrg = arrange({ [orgId]: 'viewer' })
     expect((await app.get('/subscriptions')).status).toBe(200)
-    expect((await app.post('/subscriptions', { customerId: 'cus_1', planId: plan.id })).status).toBe(403)
+    expect((await app.post('/subscriptions', { customer_id: 'cus_1', plan_id: plan.id })).status).toBe(403)
   })
 })
 
@@ -134,7 +134,7 @@ describe('metrics and plans', () => {
   it('a plan cannot rate a metric that does not exist', async () => {
     const res = await app.post('/plans', {
       code: 'bad', name: 'Bad', currency: 'EUR',
-      charges: [{ metricCode: 'nothing_meters_this', unitAmountCents: 5 }],
+      charges: [{ metric_code: 'nothing_meters_this', unit_amount_cents: 5 }],
     })
     // Otherwise it is a rate that silently never applies.
     expect([400, 404, 409]).toContain(res.status)
@@ -152,26 +152,26 @@ describe('subscriptions', () => {
   it('binds a resolved customer to a plan and snapshots the plan', async () => {
     const { subscription } = await scaffold()
     expect(subscription).toMatchObject({
-      customerId: 'cus_1', customerName: 'Acme GmbH',
-      planCode: 'standard', currency: 'EUR', status: 'active',
+      customer_id: 'cus_1', customer_name: 'Acme GmbH',
+      plan_code: 'standard', currency: 'EUR', status: 'active',
     })
-    expect(subscription.currentPeriodEnd).toBeGreaterThan(subscription.currentPeriodStart)
+    expect(subscription.current_period_end).toBeGreaterThan(subscription.current_period_start)
   })
 
   it('a customer nobody has is refused', async () => {
     await app.post('/metrics', { code: 'api_calls', name: 'API calls', aggregation: 'sum' })
     const { plan } = await json<{ plan: Plan }>(await app.post('/plans', {
-      code: 'standard', name: 'Standard', currency: 'EUR', baseAmountCents: 1000,
+      code: 'standard', name: 'Standard', currency: 'EUR', base_amount_cents: 1000,
     }))
-    expect((await app.post('/subscriptions', { customerId: 'cus_ghost', planId: plan.id })).status).toBe(404)
+    expect((await app.post('/subscriptions', { customer_id: 'cus_ghost', plan_id: plan.id })).status).toBe(404)
   })
 })
 
 describe('who collects the money', () => {
   const plan = async (code: string, base: number) =>
-    (await json<{ plan: Plan }>(await app.post('/plans', { code, name: code, currency: 'EUR', baseAmountCents: base }))).plan
-  const subscribe = async (planId: string, collection?: string) =>
-    json<{ subscription: Sub }>(await app.post('/subscriptions', { customerId: 'cus_1', planId, ...(collection ? { collection } : {}) }))
+    (await json<{ plan: Plan }>(await app.post('/plans', { code, name: code, currency: 'EUR', base_amount_cents: base }))).plan
+  const subscribe = async (plan_id: string, collection?: string) =>
+    json<{ subscription: Sub }>(await app.post('/subscriptions', { customer_id: 'cus_1', plan_id, ...(collection ? { collection } : {}) }))
 
   it('by default this service does, at period close, so the subscription is active at once', async () => {
     const { subscription } = await subscribe((await plan('pro', 1900)).id)
@@ -206,22 +206,22 @@ describe('what a payment provider reports', () => {
   let team: Plan
   let sub: Sub
   const state = (over: Record<string, unknown> = {}) => ({
-    provider: 'stripe', providerRef: 'sub_1', status: 'active', planCode: 'pro',
-    currentPeriodStart: T0, currentPeriodEnd: T1, cancelAtPeriodEnd: false, ...over,
+    provider: 'stripe', provider_ref: 'sub_1', status: 'active', plan_code: 'pro',
+    current_period_start: T0, current_period_end: T1, cancel_at_period_end: false, ...over,
   })
   const report = (over: Record<string, unknown> = {}, o: { token?: string } = svc) =>
     app.put(`/subscriptions/${sub.id}/provider`, state(over), o)
   const body = async (res: Response) => json<{ subscription: Sub; changed: string[] }>(res)
 
   beforeEach(async () => {
-    pro = (await json<{ plan: Plan }>(await app.post('/plans', { code: 'pro', name: 'Pro', currency: 'EUR', baseAmountCents: 1900 }))).plan
-    team = (await json<{ plan: Plan }>(await app.post('/plans', { code: 'team', name: 'Team', currency: 'EUR', baseAmountCents: 4900 }))).plan
-    sub = (await json<{ subscription: Sub }>(await app.post('/subscriptions', { customerId: 'cus_1', planId: pro.id, collection: 'provider' }))).subscription
+    pro = (await json<{ plan: Plan }>(await app.post('/plans', { code: 'pro', name: 'Pro', currency: 'EUR', base_amount_cents: 1900 }))).plan
+    team = (await json<{ plan: Plan }>(await app.post('/plans', { code: 'team', name: 'Team', currency: 'EUR', base_amount_cents: 4900 }))).plan
+    sub = (await json<{ subscription: Sub }>(await app.post('/subscriptions', { customer_id: 'cus_1', plan_id: pro.id, collection: 'provider' }))).subscription
   })
 
   it('the first payment links the subscription and makes it active', async () => {
     const r = await body(await report())
-    expect(r.subscription).toMatchObject({ status: 'active', provider: 'stripe', providerRef: 'sub_1', currentPeriodStart: T0, currentPeriodEnd: T1 })
+    expect(r.subscription).toMatchObject({ status: 'active', provider: 'stripe', provider_ref: 'sub_1', current_period_start: T0, current_period_end: T1 })
     expect(r.changed).toEqual(['SubscriptionProviderLinked', 'SubscriptionPeriodRolled', 'SubscriptionStatusChanged'])
   })
 
@@ -238,31 +238,31 @@ describe('what a payment provider reports', () => {
 
   it('records a plan change and a cancel-at-period-end, and stays active until the end', async () => {
     await report()
-    const r = await body(await report({ planCode: 'team', cancelAtPeriodEnd: true }))
-    expect(r.subscription).toMatchObject({ planId: team.id, planCode: 'team', cancelAtPeriodEnd: true, status: 'active' })
+    const r = await body(await report({ plan_code: 'team', cancel_at_period_end: true }))
+    expect(r.subscription).toMatchObject({ plan_id: team.id, plan_code: 'team', cancel_at_period_end: true, status: 'active' })
   })
 
   it('ends it with the reason the provider gives, and an ended subscription does not come back', async () => {
     await report()
-    const r = await body(await report({ status: 'canceled', endedReason: 'payment_failed' }))
-    expect(r.subscription).toMatchObject({ status: 'canceled', endedReason: 'payment_failed' })
+    const r = await body(await report({ status: 'canceled', ended_reason: 'payment_failed' }))
+    expect(r.subscription).toMatchObject({ status: 'canceled', ended_reason: 'payment_failed' })
     expect((await body(await report({ status: 'canceled' }))).changed).toEqual([])
     expect((await report({ status: 'active' })).status).toBe(409)
   })
 
   it('refuses a second provider id for a linked subscription', async () => {
     await report()
-    const res = await report({ providerRef: 'sub_other' })
+    const res = await report({ provider_ref: 'sub_other' })
     expect(res.status).toBe(409)
     expect((await json<{ error: string }>(res)).error).toBe('provider_ref_mismatch')
   })
 
   it('refuses a plan code this org does not have, rather than inventing one', async () => {
-    expect((await report({ planCode: 'enterprise' })).status).toBe(422)
+    expect((await report({ plan_code: 'enterprise' })).status).toBe(422)
   })
 
   it('refuses to report on a subscription this service invoices', async () => {
-    const own = (await json<{ subscription: Sub }>(await app.post('/subscriptions', { customerId: 'cus_2', planId: team.id }))).subscription
+    const own = (await json<{ subscription: Sub }>(await app.post('/subscriptions', { customer_id: 'cus_2', plan_id: team.id }))).subscription
     const res = await app.put(`/subscriptions/${own.id}/provider`, state(), svc)
     expect(res.status).toBe(409)
   })
@@ -272,7 +272,7 @@ describe('what a payment provider reports', () => {
   })
 
   it('a provider-collected subscription is never invoiced by the close', async () => {
-    await report({ currentPeriodStart: 1_000, currentPeriodEnd: 2_000 })
+    await report({ current_period_start: 1_000, current_period_end: 2_000 })
     const { report: closeReport } = await json<CloseReport>(await app.post('/close', {}))
     expect(closeReport.closed).toHaveLength(0)
     expect(closeReport.skipped.map((s) => s.reason)).toContain('provider_collected')
@@ -283,13 +283,13 @@ describe('what a payment provider reports', () => {
 describe('one live subscription per customer', () => {
   const svc = { token: makeServiceToken('stripe-service') }
   const plan = async (code: string, base: number) =>
-    (await json<{ plan: Plan }>(await app.post('/plans', { code, name: code, currency: 'EUR', baseAmountCents: base }))).plan
-  const subscribe = (planId: string, collection?: string) =>
-    app.post('/subscriptions', { customerId: 'cus_1', planId, ...(collection ? { collection } : {}) })
+    (await json<{ plan: Plan }>(await app.post('/plans', { code, name: code, currency: 'EUR', base_amount_cents: base }))).plan
+  const subscribe = (plan_id: string, collection?: string) =>
+    app.post('/subscriptions', { customer_id: 'cus_1', plan_id, ...(collection ? { collection } : {}) })
   const sub = async (res: Response | Promise<Response>) => (await json<{ subscription: Sub }>(await res)).subscription
   const paid = (ref: string) => app.put(`/subscriptions/${ref}/provider`, {
-    provider: 'stripe', providerRef: `sub_${ref}`, status: 'active', planCode: 'pro',
-    currentPeriodStart: 1, currentPeriodEnd: 2, cancelAtPeriodEnd: false,
+    provider: 'stripe', provider_ref: `sub_${ref}`, status: 'active', plan_code: 'pro',
+    current_period_start: 1, current_period_end: 2, cancel_at_period_end: false,
   }, svc)
 
   it('a second subscription is refused, and the answer names the one there is', async () => {
@@ -297,7 +297,7 @@ describe('one live subscription per customer', () => {
     const first = await sub(subscribe(pro.id))
     const res = await subscribe(pro.id)
     expect(res.status).toBe(409)
-    expect(await json<{ error: string; subscriptionId: string }>(res)).toMatchObject({ error: 'already_subscribed', subscriptionId: first.id })
+    expect(await json<{ error: string; subscription_id: string }>(res)).toMatchObject({ error: 'already_subscribed', subscription_id: first.id })
   })
 
   it('an unpaid attempt counts as live, so the next attempt reuses it instead of piling up', async () => {
@@ -305,7 +305,7 @@ describe('one live subscription per customer', () => {
     const attempt = await sub(subscribe(pro.id, 'provider'))
     const res = await subscribe(pro.id, 'provider')
     expect(res.status).toBe(409)
-    expect((await json<{ subscriptionId: string }>(res)).subscriptionId).toBe(attempt.id)
+    expect((await json<{ subscription_id: string }>(res)).subscription_id).toBe(attempt.id)
   })
 
   it('a canceled subscription is not live: the customer may subscribe again', async () => {
@@ -325,7 +325,7 @@ describe('one live subscription per customer', () => {
     expect((await sub(app.get(`/subscriptions/${free.id}`))).status).toBe('active')
 
     await paid(up.id)
-    expect((await sub(app.get(`/subscriptions/${free.id}`)))).toMatchObject({ status: 'canceled', endedReason: 'upgraded' })
+    expect((await sub(app.get(`/subscriptions/${free.id}`)))).toMatchObject({ status: 'canceled', ended_reason: 'upgraded' })
     expect((await sub(app.get(`/subscriptions/${up.id}`))).status).toBe('active')
   })
 
@@ -340,26 +340,26 @@ describe('one live subscription per customer', () => {
 describe('changing plan, and asking what a customer is on', () => {
   const svc = { token: makeServiceToken('stripe-service') }
   const plan = async (code: string, base: number) =>
-    (await json<{ plan: Plan }>(await app.post('/plans', { code, name: code, currency: 'EUR', baseAmountCents: base }))).plan
+    (await json<{ plan: Plan }>(await app.post('/plans', { code, name: code, currency: 'EUR', base_amount_cents: base }))).plan
   const sub = async (res: Response | Promise<Response>) => (await json<{ subscription: Sub }>(await res)).subscription
 
   it('an invoice-collected subscription moves to another plan by id or code', async () => {
     const pro = await plan('pro', 1900)
     const team = await plan('team', 4900)
-    const s1 = await sub(app.post('/subscriptions', { customerId: 'cus_1', planId: pro.id }))
-    const moved = await sub(app.post(`/subscriptions/${s1.id}/plan`, { planId: 'team' }))
-    expect(moved).toMatchObject({ planId: team.id, planCode: 'team', status: 'active' })
+    const s1 = await sub(app.post('/subscriptions', { customer_id: 'cus_1', plan_id: pro.id }))
+    const moved = await sub(app.post(`/subscriptions/${s1.id}/plan`, { plan_id: 'team' }))
+    expect(moved).toMatchObject({ plan_id: team.id, plan_code: 'team', status: 'active' })
   })
 
   it('a provider-collected subscription changes plan and ends at the provider, never here', async () => {
     const pro = await plan('pro', 1900)
     await plan('team', 4900)
-    const s1 = await sub(app.post('/subscriptions', { customerId: 'cus_1', planId: pro.id, collection: 'provider' }))
+    const s1 = await sub(app.post('/subscriptions', { customer_id: 'cus_1', plan_id: pro.id, collection: 'provider' }))
     await app.put(`/subscriptions/${s1.id}/provider`, {
-      provider: 'stripe', providerRef: 'sub_1', status: 'active', planCode: 'pro',
-      currentPeriodStart: 1, currentPeriodEnd: 2, cancelAtPeriodEnd: false,
+      provider: 'stripe', provider_ref: 'sub_1', status: 'active', plan_code: 'pro',
+      current_period_start: 1, current_period_end: 2, cancel_at_period_end: false,
     }, svc)
-    for (const res of [await app.post(`/subscriptions/${s1.id}/plan`, { planId: 'team' }), await app.post(`/subscriptions/${s1.id}/cancel`, {})]) {
+    for (const res of [await app.post(`/subscriptions/${s1.id}/plan`, { plan_id: 'team' }), await app.post(`/subscriptions/${s1.id}/cancel`, {})]) {
       expect(res.status).toBe(409)
       expect((await json<{ error: string }>(res)).error).toBe('managed_by_provider')
     }
@@ -368,21 +368,21 @@ describe('changing plan, and asking what a customer is on', () => {
   it('a free plan a provider would collect cannot be "changed" to a paid one unpaid', async () => {
     const hobby = await plan('hobby', 0)
     await plan('pro', 1900)
-    const free = await sub(app.post('/subscriptions', { customerId: 'cus_1', planId: hobby.id, collection: 'provider' }))
-    expect((await app.post(`/subscriptions/${free.id}/plan`, { planId: 'pro' })).status).toBe(409)
+    const free = await sub(app.post('/subscriptions', { customer_id: 'cus_1', plan_id: hobby.id, collection: 'provider' }))
+    expect((await app.post(`/subscriptions/${free.id}/plan`, { plan_id: 'pro' })).status).toBe(409)
   })
 
   it('an attempt nobody is charging yet may be ended here, as an expired checkout is', async () => {
     const pro = await plan('pro', 1900)
-    const attempt = await sub(app.post('/subscriptions', { customerId: 'cus_1', planId: pro.id, collection: 'provider' }))
+    const attempt = await sub(app.post('/subscriptions', { customer_id: 'cus_1', plan_id: pro.id, collection: 'provider' }))
     const ended = await sub(app.post(`/subscriptions/${attempt.id}/cancel`, { reason: 'checkout_expired' }))
-    expect(ended).toMatchObject({ status: 'canceled', endedReason: 'checkout_expired' })
+    expect(ended).toMatchObject({ status: 'canceled', ended_reason: 'checkout_expired' })
   })
 
   it('lists one customer\'s subscriptions by the id the integration already has', async () => {
     const pro = await plan('pro', 1900)
-    const mine = await sub(app.post('/subscriptions', { customerId: 'cus_1', planId: pro.id }))
-    await app.post('/subscriptions', { customerId: 'cus_2', planId: pro.id })
+    const mine = await sub(app.post('/subscriptions', { customer_id: 'cus_1', plan_id: pro.id }))
+    await app.post('/subscriptions', { customer_id: 'cus_2', plan_id: pro.id })
     const { subscriptions } = await json<{ subscriptions: Sub[] }>(await app.get('/subscriptions?customer=acme-in-our-app'))
     expect(subscriptions.map((x) => x.id)).toEqual([mine.id])
   })
@@ -406,7 +406,7 @@ describe('usage', () => {
 
     const { rating } = await json<{ rating: Rating }>(await app.get(`/subscriptions/${subscription.id}/rating`))
     // 5000 base + 100 calls × 2 = 5200, not 5400.
-    expect(rating.totalCents).toBe(5200)
+    expect(rating.total_cents).toBe(5200)
   })
 
   it('aggregation decides what the number means', async () => {
@@ -418,13 +418,13 @@ describe('usage', () => {
     // max: the high-water mark, not the total.
     const { rating } = await json<{ rating: Rating }>(await app.get(`/subscriptions/${subscription.id}/rating`))
     expect(rating.lines[0]!.quantity).toBe(7)
-    expect(rating.totalCents).toBe(700)
+    expect(rating.total_cents).toBe(700)
   })
 
   it('usage against a metric this org has never defined is refused', async () => {
     const { subscription } = await scaffold()
     const res = await app.post('/usage', {
-      subscriptionId: subscription.id, metricCode: 'not_a_metric', quantity: 1, transactionId: 'tx-x',
+      subscription_id: subscription.id, metric_code: 'not_a_metric', quantity: 1, transaction_id: 'tx-x',
     })
     expect(res.status).toBe(400)
     expect((await json<{ error: string }>(res)).error).toBe('unknown_metric')
@@ -446,9 +446,9 @@ describe('rating', () => {
     await meter(subscription.id, 250, 'tx-1')
 
     const { rating } = await json<{ rating: Rating }>(await app.get(`/subscriptions/${subscription.id}/rating`))
-    expect(rating.baseAmountCents).toBe(5000)
-    expect(rating.lines[0]).toMatchObject({ metricCode: 'api_calls', quantity: 250, amountCents: 500 })
-    expect(rating.totalCents).toBe(5500)
+    expect(rating.base_amount_cents).toBe(5000)
+    expect(rating.lines[0]).toMatchObject({ metric_code: 'api_calls', quantity: 250, amount_cents: 500 })
+    expect(rating.total_cents).toBe(5500)
 
     // Rating is a question, not an act.
     expect(invoicesRaised).toHaveLength(0)
@@ -465,33 +465,33 @@ describe('period close', () => {
     const { subscription } = await scaffold()
     await meter(subscription.id, 100, 'tx-1')
 
-    const res = await app.post('/close', { subscriptionId: subscription.id, force: true })
+    const res = await app.post('/close', { subscription_id: subscription.id, force: true })
     expect(res.status).toBe(200)
     const { report } = await json<CloseReport>(res)
     expect(report.closed).toHaveLength(1)
-    expect(report.closed[0]!.totalCents).toBe(5200)
+    expect(report.closed[0]!.total_cents).toBe(5200)
     expect(invoicesRaised).toHaveLength(1)
-    expect(invoicesRaised[0]).toMatchObject({ customerId: 'cus_1', currency: 'EUR' })
+    expect(invoicesRaised[0]).toMatchObject({ customer_id: 'cus_1', currency: 'EUR' })
   })
 
   it('forcing a period that has not ended invoices it but does not advance it', async () => {
     const { subscription } = await scaffold()
     await meter(subscription.id, 100, 'tx-1')
-    await app.post('/close', { subscriptionId: subscription.id, force: true })
+    await app.post('/close', { subscription_id: subscription.id, force: true })
 
     // The period is still open: rolling it here would jump a month every time
     // somebody forced a close, and force exists for corrections and tests.
     const after = await json<{ subscription: Sub }>(await app.get(`/subscriptions/${subscription.id}`))
-    expect(after.subscription.currentPeriodStart).toBe(subscription.currentPeriodStart)
-    expect(after.subscription.currentPeriodEnd).toBe(subscription.currentPeriodEnd)
+    expect(after.subscription.current_period_start).toBe(subscription.current_period_start)
+    expect(after.subscription.current_period_end).toBe(subscription.current_period_end)
   })
 
   it('forcing it again finds the marker and does not invoice twice', async () => {
     const { subscription } = await scaffold()
     await meter(subscription.id, 100, 'tx-1')
-    await app.post('/close', { subscriptionId: subscription.id, force: true })
+    await app.post('/close', { subscription_id: subscription.id, force: true })
 
-    const again = await json<CloseReport>(await app.post('/close', { subscriptionId: subscription.id, force: true }))
+    const again = await json<CloseReport>(await app.post('/close', { subscription_id: subscription.id, force: true }))
     expect(again.report.closed).toHaveLength(0)
     expect(again.report.skipped[0]).toMatchObject({ reason: 'already_closed' })
     expect(invoicesRaised).toHaveLength(1)
@@ -499,9 +499,9 @@ describe('period close', () => {
 
   it('a period that rates to nothing is closed without an invoice', async () => {
     const { subscription } = await scaffold({ base: 0, rate: 2 })
-    const { report } = await json<CloseReport>(await app.post('/close', { subscriptionId: subscription.id, force: true }))
+    const { report } = await json<CloseReport>(await app.post('/close', { subscription_id: subscription.id, force: true }))
     expect(report.closed).toHaveLength(1)
-    expect(report.closed[0]!.invoiceNumber).toBeNull()
+    expect(report.closed[0]!.invoice_number).toBeNull()
     expect(invoicesRaised).toHaveLength(0)
   })
 
@@ -509,7 +509,7 @@ describe('period close', () => {
     const { subscription } = await scaffold()
     await app.post(`/subscriptions/${subscription.id}/cancel`, {})
 
-    const { report } = await json<CloseReport>(await app.post('/close', { subscriptionId: subscription.id, force: true }))
+    const { report } = await json<CloseReport>(await app.post('/close', { subscription_id: subscription.id, force: true }))
     expect(report.closed).toHaveLength(0)
     expect(report.skipped[0]).toMatchObject({ status: 'skipped', reason: 'canceled' })
     expect(invoicesRaised).toHaveLength(0)
@@ -517,7 +517,7 @@ describe('period close', () => {
 
   it('reports that it ran without a lock', async () => {
     const { subscription } = await scaffold()
-    const { report } = await json<CloseReport>(await app.post('/close', { subscriptionId: subscription.id, force: true }))
+    const { report } = await json<CloseReport>(await app.post('/close', { subscription_id: subscription.id, force: true }))
     // No KV in these tests. The marker still makes it idempotent; the lock is a
     // second guard, and the report is honest about not having had one.
     expect(report.locked).toBe(false)
@@ -530,7 +530,7 @@ describe('period close', () => {
     const was = process.env['NODE_ENV']
     process.env['NODE_ENV'] = 'production'
     try {
-      const res = await app.post('/close', { subscriptionId: subscription.id, force: true })
+      const res = await app.post('/close', { subscription_id: subscription.id, force: true })
       expect(res.status).toBe(200)
       const { report } = await json<CloseReport>(res)
       expect(report.locked).toBe(false)

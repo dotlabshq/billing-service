@@ -1,3 +1,7 @@
+import {
+  newNamesOnClose, newNamesOnPlan, newNamesOnProviderState, newNamesOnSubscription, newNamesOnUsage,
+  oldNamesOnCloseReport, oldNamesOnMetric, oldNamesOnPlan, oldNamesOnRating, oldNamesOnSubscription, oldNamesOnUsage,
+} from './compat.js'
 import type {
   Metric, Plan, Subscription, Usage, PeriodRating, CloseReport, ClosePeriodsInput,
   CreateMetricInput, UpdateMetricInput,
@@ -6,8 +10,15 @@ import type {
 } from './types.js'
 
 export type {
-  Metric, Plan, Subscription, Charge, Aggregation, Interval, SubscriptionStatus, Collection,
-  Usage, RatedLine, PeriodRating, CloseResult, CloseReport, ClosePeriodsInput,
+  Metric, MetricDto, MetricDeprecated,
+  Plan, PlanDto, PlanDeprecated,
+  Charge, ChargeDto, ChargeDeprecated, ChargeInput,
+  Subscription, SubscriptionDto, SubscriptionDeprecated,
+  Usage, UsageDto, UsageDeprecated,
+  RatedLine, RatedLineDto, RatedLineDeprecated,
+  PeriodRating, PeriodRatingDto, PeriodRatingDeprecated,
+  CloseResult, CloseResultDto, CloseResultDeprecated, CloseReport, CloseReportDto, ClosePeriodsInput,
+  Aggregation, Interval, SubscriptionStatus, Collection,
   MetricRow, PlanRow, SubscriptionRow, UsageRow, CloseRow,
   CreateMetricInput, UpdateMetricInput, CreatePlanInput, UpdatePlanInput,
   CreateSubscriptionInput, RecordUsageInput, ProviderSubscriptionState,
@@ -15,11 +26,15 @@ export type {
 
 export interface BillingClientOptions {
   /** Base URL of billing-service (e.g. BILLING_SERVICE_URL). */
-  baseUrl: string
-  /** Bearer token — the caller's identity JWT. */
+  base_url?: string
+  /** Bearer token — the caller's token (a service forwards its request's `realm_token`). */
   token?: string
   /** Active org id — sent as X-Org-Id (billing is org-scoped, tenant = org). */
-  orgId?: string
+  org_id?: string
+  /** @deprecated Read `base_url`. Accepted until the last caller has moved. */
+  baseUrl?: string // deprecated
+  /** @deprecated Read `org_id`. Accepted until the last caller has moved. */
+  orgId?: string // deprecated
   fetch?: typeof fetch
 }
 
@@ -43,30 +58,33 @@ export interface HttpClient {
 /**
  * Paths here are the service's own — `/plans`, not `/v1/plans`. A gateway
  * publishes the service at `/v1/<name>` and strips that prefix (ADR-042 §4), so
- * the client says what the service serves and `baseUrl` says where it is.
+ * the client says what the service serves and `base_url` says where it is.
  */
 export class BillingClient {
-  private readonly baseUrl: string
+  private readonly root: string
   private readonly fetchImpl: typeof fetch
   constructor(private readonly opts: BillingClientOptions) {
-    this.baseUrl = opts.baseUrl.replace(/\/$/, '')
+    const base = opts.base_url ?? opts.baseUrl // deprecated spelling, read until the last caller has moved
+    if (!base) throw new Error('BillingClient needs base_url')
+    this.root = base.replace(/\/$/, '')
     this.fetchImpl = opts.fetch ?? globalThis.fetch
   }
 
-  withOrg(orgId: string): BillingClient {
-    return new BillingClient({ ...this.opts, orgId })
+  withOrg(org_id: string): BillingClient {
+    return new BillingClient({ ...this.opts, org_id, orgId: org_id }) // orgId: deprecated spelling, kept in step
   }
 
   private headers(json: boolean, extra: Record<string, string> = {}): Record<string, string> {
     const h: Record<string, string> = {}
     if (json) h['Content-Type'] = 'application/json'
     if (this.opts.token) h['Authorization'] = `Bearer ${this.opts.token}`
-    if (this.opts.orgId) h['X-Org-Id'] = this.opts.orgId
+    const org = this.opts.org_id ?? this.opts.orgId // deprecated spelling, read until the last caller has moved
+    if (org) h['X-Org-Id'] = org
     return { ...h, ...extra }
   }
 
   async api<T>(method: string, path: string, body?: unknown, extra: Record<string, string> = {}): Promise<T> {
-    const res = await this.fetchImpl(`${this.baseUrl}${path}`, {
+    const res = await this.fetchImpl(`${this.root}${path}`, {
       method,
       headers: this.headers(body !== undefined, extra),
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
@@ -95,16 +113,16 @@ export class BillingClient {
 
   // ── metrics ─────────────────────────────────────────────────────────────────
   async listMetrics(): Promise<Metric[]> {
-    return (await this.api<{ metrics: Metric[] }>('GET', '/metrics')).metrics
+    return (await this.api<{ metrics: Metric[] }>('GET', '/metrics')).metrics.map(oldNamesOnMetric)
   }
   async getMetric(ref: string): Promise<Metric> {
-    return (await this.api<{ metric: Metric }>('GET', `/metrics/${ref}`)).metric
+    return oldNamesOnMetric((await this.api<{ metric: Metric }>('GET', `/metrics/${ref}`)).metric)
   }
   async createMetric(input: CreateMetricInput): Promise<Metric> {
-    return (await this.api<{ metric: Metric }>('POST', '/metrics', input)).metric
+    return oldNamesOnMetric((await this.api<{ metric: Metric }>('POST', '/metrics', input)).metric)
   }
   async updateMetric(ref: string, input: UpdateMetricInput): Promise<Metric> {
-    return (await this.api<{ metric: Metric }>('PATCH', `/metrics/${ref}`, input)).metric
+    return oldNamesOnMetric((await this.api<{ metric: Metric }>('PATCH', `/metrics/${ref}`, input)).metric)
   }
   async deleteMetric(ref: string): Promise<void> {
     await this.api('DELETE', `/metrics/${ref}`)
@@ -112,16 +130,16 @@ export class BillingClient {
 
   // ── plans ───────────────────────────────────────────────────────────────────
   async listPlans(): Promise<Plan[]> {
-    return (await this.api<{ plans: Plan[] }>('GET', '/plans')).plans
+    return (await this.api<{ plans: Plan[] }>('GET', '/plans')).plans.map(oldNamesOnPlan)
   }
   async getPlan(ref: string): Promise<Plan> {
-    return (await this.api<{ plan: Plan }>('GET', `/plans/${ref}`)).plan
+    return oldNamesOnPlan((await this.api<{ plan: Plan }>('GET', `/plans/${ref}`)).plan)
   }
   async createPlan(input: CreatePlanInput): Promise<Plan> {
-    return (await this.api<{ plan: Plan }>('POST', '/plans', input)).plan
+    return oldNamesOnPlan((await this.api<{ plan: Plan }>('POST', '/plans', newNamesOnPlan(input))).plan)
   }
   async updatePlan(ref: string, input: UpdatePlanInput): Promise<Plan> {
-    return (await this.api<{ plan: Plan }>('PATCH', `/plans/${ref}`, input)).plan
+    return oldNamesOnPlan((await this.api<{ plan: Plan }>('PATCH', `/plans/${ref}`, newNamesOnPlan(input))).plan)
   }
   async deletePlan(ref: string): Promise<void> {
     await this.api('DELETE', `/plans/${ref}`)
@@ -134,50 +152,53 @@ export class BillingClient {
     if (opts.status) p.set('status', opts.status)
     if (opts.customer) p.set('customer', opts.customer)
     const q = p.size ? `?${p}` : ''
-    return (await this.api<{ subscriptions: Subscription[] }>('GET', `/subscriptions${q}`)).subscriptions
+    return (await this.api<{ subscriptions: Subscription[] }>('GET', `/subscriptions${q}`)).subscriptions.map(oldNamesOnSubscription)
   }
 
   async getSubscription(ref: string): Promise<Subscription> {
-    return (await this.api<{ subscription: Subscription }>('GET', `/subscriptions/${ref}`)).subscription
+    return oldNamesOnSubscription((await this.api<{ subscription: Subscription }>('GET', `/subscriptions/${ref}`)).subscription)
   }
   async createSubscription(input: CreateSubscriptionInput): Promise<Subscription> {
-    return (await this.api<{ subscription: Subscription }>('POST', '/subscriptions', input)).subscription
+    return oldNamesOnSubscription((await this.api<{ subscription: Subscription }>('POST', '/subscriptions', newNamesOnSubscription(input))).subscription)
   }
   async cancelSubscription(ref: string, reason?: string): Promise<Subscription> {
-    return (await this.api<{ subscription: Subscription }>('POST', `/subscriptions/${ref}/cancel`, { reason: reason ?? '' })).subscription
+    return oldNamesOnSubscription((await this.api<{ subscription: Subscription }>('POST', `/subscriptions/${ref}/cancel`, { reason: reason ?? '' })).subscription)
   }
   /** Move an invoice-collected subscription to another plan (id / short id / code). */
-  async changeSubscriptionPlan(ref: string, planId: string): Promise<Subscription> {
-    return (await this.api<{ subscription: Subscription }>('POST', `/subscriptions/${ref}/plan`, { planId })).subscription
+  async changeSubscriptionPlan(ref: string, plan_id: string): Promise<Subscription> {
+    return oldNamesOnSubscription((await this.api<{ subscription: Subscription }>('POST', `/subscriptions/${ref}/plan`, { plan_id })).subscription)
   }
   /**
    * Report a payment provider's current state of a subscription (service
    * token only). Idempotent: billing records only what differs.
    */
   async reconcileProviderSubscription(ref: string, state: ProviderSubscriptionState): Promise<{ subscription: Subscription; changed: string[] }> {
-    return await this.api<{ subscription: Subscription; changed: string[] }>('PUT', `/subscriptions/${ref}/provider`, state)
+    const r = await this.api<{ subscription: Subscription; changed: string[] }>('PUT', `/subscriptions/${ref}/provider`, newNamesOnProviderState(state))
+    return { ...r, subscription: oldNamesOnSubscription(r.subscription) }
   }
 
   // ── usage (metering) ──────────────────────────────────────────────────────--
-  /** Idempotent usage ingest — re-sending the same transactionId is a no-op. */
+  /** Idempotent usage ingest — re-sending the same `transaction_id` is a no-op. */
   async recordUsage(input: RecordUsageInput): Promise<Usage> {
-    return (await this.api<{ usage: Usage }>('POST', '/usage', input)).usage
+    return oldNamesOnUsage((await this.api<{ usage: Usage }>('POST', '/usage', newNamesOnUsage(input))).usage)
   }
-  async listUsage(opts: { subscriptionId: string; period?: number }): Promise<Usage[]> {
-    const p = new URLSearchParams({ subscription: opts.subscriptionId })
+  async listUsage(opts: { subscription_id?: string; period?: number; /** @deprecated Send `subscription_id`. */ subscriptionId?: string }): Promise<Usage[]> {
+    const subscription = opts.subscription_id ?? opts.subscriptionId // deprecated spelling
+    if (!subscription) throw new Error('listUsage needs subscription_id')
+    const p = new URLSearchParams({ subscription })
     if (opts.period !== undefined) p.set('period', String(opts.period))
-    return (await this.api<{ usage: Usage[] }>('GET', `/usage?${p.toString()}`)).usage
+    return (await this.api<{ usage: Usage[] }>('GET', `/usage?${p.toString()}`)).usage.map(oldNamesOnUsage)
   }
   /** Preview what a subscription's period would bill (base + rated usage). No invoice. */
   async rateSubscription(ref: string, opts: { period?: number } = {}): Promise<PeriodRating> {
     const q = opts.period !== undefined ? `?period=${opts.period}` : ''
-    return (await this.api<{ rating: PeriodRating }>('GET', `/subscriptions/${ref}/rating${q}`)).rating
+    return oldNamesOnRating((await this.api<{ rating: PeriodRating }>('GET', `/subscriptions/${ref}/rating${q}`)).rating)
   }
 
   // ── period close ──────────────────────────────────────────────────────────--
   /** Close due subscription-periods → finalized invoices. Idempotent + locked (ADR-011 §3). */
   async closePeriods(input: ClosePeriodsInput = {}): Promise<CloseReport> {
-    return (await this.api<{ report: CloseReport }>('POST', '/close', input)).report
+    return oldNamesOnCloseReport((await this.api<{ report: CloseReport }>('POST', '/close', newNamesOnClose(input))).report)
   }
 }
 

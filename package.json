@@ -1,6 +1,6 @@
 {
   "name": "@dotlabshq/billing-service",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "private": true,
   "type": "module",
   "main": "./dist/index.js",
@@ -12,6 +12,7 @@
     "test:watch": "vitest"
   },
   "dependencies": {
+    "@baseworks/auth": "workspace:*",
     "@baseworks/billing": "workspace:*",
     "@baseworks/core": "workspace:*",
     "@baseworks/customers": "workspace:*",
@@ -22,7 +23,6 @@
     "ioredis": "5.10.1"
   },
   "devDependencies": {
-    "@baseworks/auth": "workspace:*",
     "@baseworks/tsconfig": "workspace:*",
     "@hono/node-server": "^1.19.14",
     "@hono/zod-validator": "^0.4.3",

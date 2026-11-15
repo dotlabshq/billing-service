@@ -27,37 +27,80 @@ export interface PlanRow {
   updated_at: number
 }
 
-// ── REST DTOs (camelCase) ─────────────────────────────────────────────────────
+// ── REST DTOs (snake_case, as every service in the realm speaks: ADR-0003) ───
+//
+// Until 0.4.0 the wire was camelCase. The service now answers snake_case only;
+// this client puts the old camelCase names back on what it returns, as
+// non-enumerable properties (readable, but `JSON.stringify` and `toEqual` do
+// not see them), so a caller that has not moved still builds and runs. Every
+// such name is marked @deprecated and listed in the README.
 
-export interface Metric {
+export interface MetricDto {
   id: string
-  shortId: string
+  short_id: string
   code: string
   name: string
   aggregation: Aggregation
   unit: string | null
+  created_at: number
+  updated_at: number
+}
+export interface MetricDeprecated {
+  /** @deprecated Read `short_id`. */
+  shortId: string
+  /** @deprecated Read `created_at`. */
   createdAt: number
+  /** @deprecated Read `updated_at`. */
   updatedAt: number
 }
+export type Metric = MetricDto & MetricDeprecated
 
 /** Standard per-unit charge on a metric (integer cents per aggregated unit). */
-export interface Charge {
+export interface ChargeDto {
+  metric_code: string
+  unit_amount_cents: number
+}
+export interface ChargeDeprecated {
+  /** @deprecated Read `metric_code`. */
   metricCode: string
+  /** @deprecated Read `unit_amount_cents`. */
   unitAmountCents: number
 }
+export type Charge = ChargeDto & ChargeDeprecated
 
-export interface Plan {
+/** A charge as supplied by the caller. */
+export interface ChargeInput {
+  metric_code?: string
+  unit_amount_cents?: number
+  /** @deprecated Send `metric_code`. */
+  metricCode?: string
+  /** @deprecated Send `unit_amount_cents`. */
+  unitAmountCents?: number
+}
+
+export interface PlanDto {
   id: string
-  shortId: string
+  short_id: string
   code: string
   name: string
   currency: string
   interval: Interval
+  base_amount_cents: number
+  charges: ChargeDto[]
+  created_at: number
+  updated_at: number
+}
+export interface PlanDeprecated {
+  /** @deprecated Read `short_id`. */
+  shortId: string
+  /** @deprecated Read `base_amount_cents`. */
   baseAmountCents: number
-  charges: Charge[]
+  /** @deprecated Read `created_at`. */
   createdAt: number
+  /** @deprecated Read `updated_at`. */
   updatedAt: number
 }
+export type Plan = Omit<PlanDto, 'charges'> & { charges: Charge[] } & PlanDeprecated
 
 export interface CreateMetricInput {
   code: string
@@ -76,13 +119,17 @@ export interface CreatePlanInput {
   name: string
   currency: string
   interval?: Interval
+  base_amount_cents?: number
+  charges?: ChargeInput[]
+  /** @deprecated Send `base_amount_cents`. */
   baseAmountCents?: number
-  charges?: Charge[]
 }
 export interface UpdatePlanInput {
   name?: string
+  base_amount_cents?: number
+  charges?: ChargeInput[]
+  /** @deprecated Send `base_amount_cents`. */
   baseAmountCents?: number
-  charges?: Charge[]
 }
 
 // ── subscriptions ─────────────────────────────────────────────────────────────
@@ -111,36 +158,65 @@ export interface SubscriptionRow {
   updated_at: number
 }
 
-export interface Subscription {
+export interface SubscriptionDto {
   id: string
-  shortId: string
-  customerId: string
-  customerName: string | null
-  planId: string
-  planCode: string
+  short_id: string
+  customer_id: string
+  customer_name: string | null
+  plan_id: string
+  plan_code: string
   currency: string
   status: SubscriptionStatus
   collection: Collection
   /** The payment provider that collects it (`stripe`), once linked. */
   provider: string | null
   /** The provider's own id for it (Stripe `sub_…`), once linked. */
-  providerRef: string | null
+  provider_ref: string | null
   /** Asked to stop at the end of the current period; still active until then. */
-  cancelAtPeriodEnd: boolean
+  cancel_at_period_end: boolean
   /** Why it ended: the cancel reason, `upgraded`, `checkout_expired`, … */
+  ended_reason: string | null
+  current_period_start: number
+  current_period_end: number
+  started_at: number
+  created_at: number
+  updated_at: number
+}
+export interface SubscriptionDeprecated {
+  /** @deprecated Read `short_id`. */
+  shortId: string
+  /** @deprecated Read `customer_id`. */
+  customerId: string
+  /** @deprecated Read `customer_name`. */
+  customerName: string | null
+  /** @deprecated Read `plan_id`. */
+  planId: string
+  /** @deprecated Read `plan_code`. */
+  planCode: string
+  /** @deprecated Read `provider_ref`. */
+  providerRef: string | null
+  /** @deprecated Read `cancel_at_period_end`. */
+  cancelAtPeriodEnd: boolean
+  /** @deprecated Read `ended_reason`. */
   endedReason: string | null
+  /** @deprecated Read `current_period_start`. */
   currentPeriodStart: number
+  /** @deprecated Read `current_period_end`. */
   currentPeriodEnd: number
+  /** @deprecated Read `started_at`. */
   startedAt: number
+  /** @deprecated Read `created_at`. */
   createdAt: number
+  /** @deprecated Read `updated_at`. */
   updatedAt: number
 }
+export type Subscription = SubscriptionDto & SubscriptionDeprecated
 
 export interface CreateSubscriptionInput {
   /** Customer ref (id / short_id / external_id) — resolved via customers-service. */
-  customerId: string
+  customer_id?: string
   /** Plan ref (id / short_id / code). */
-  planId: string
+  plan_id?: string
   /**
    * Who collects: `invoice` (default) — this service, at period close; the
    * subscription is `active` at once. `provider` — a payment provider; a paid
@@ -148,6 +224,10 @@ export interface CreateSubscriptionInput {
    * A free plan is `active` either way.
    */
   collection?: Collection
+  /** @deprecated Send `customer_id`. */
+  customerId?: string
+  /** @deprecated Send `plan_id`. */
+  planId?: string
 }
 
 /**
@@ -157,14 +237,26 @@ export interface CreateSubscriptionInput {
  */
 export interface ProviderSubscriptionState {
   provider: string
-  providerRef: string
+  provider_ref?: string
   status: 'active' | 'past_due' | 'canceled'
   /** A plan code of this org — the provider's price maps back to it. */
-  planCode: string
-  currentPeriodStart: number
-  currentPeriodEnd: number
-  cancelAtPeriodEnd: boolean
+  plan_code?: string
+  current_period_start?: number
+  current_period_end?: number
+  cancel_at_period_end?: boolean
   /** Recorded as the reason when `status` is `canceled`. */
+  ended_reason?: string
+  /** @deprecated Send `provider_ref`. */
+  providerRef?: string
+  /** @deprecated Send `plan_code`. */
+  planCode?: string
+  /** @deprecated Send `current_period_start`. */
+  currentPeriodStart?: number
+  /** @deprecated Send `current_period_end`. */
+  currentPeriodEnd?: number
+  /** @deprecated Send `cancel_at_period_end`. */
+  cancelAtPeriodEnd?: boolean
+  /** @deprecated Send `ended_reason`. */
   endedReason?: string
 }
 
@@ -180,50 +272,91 @@ export interface UsageRow {
   created_at: number
 }
 
-export interface Usage {
+export interface UsageDto {
   id: string
-  subscriptionId: string
-  metricCode: string
+  subscription_id: string
+  metric_code: string
   quantity: number
   period: number
+  transaction_id: string
+  created_at: number
+}
+export interface UsageDeprecated {
+  /** @deprecated Read `subscription_id`. */
+  subscriptionId: string
+  /** @deprecated Read `metric_code`. */
+  metricCode: string
+  /** @deprecated Read `transaction_id`. */
   transactionId: string
+  /** @deprecated Read `created_at`. */
   createdAt: number
 }
+export type Usage = UsageDto & UsageDeprecated
 
 export interface RecordUsageInput {
   /** Subscription ref (id / short_id). */
-  subscriptionId: string
+  subscription_id?: string
   /** Metric code — must be a defined metric. */
-  metricCode: string
+  metric_code?: string
   /** Metered quantity (decimal-safe). Ignored for `count` metrics. */
   quantity: number
   /** Idempotency key — unique per subscription; re-sending is a no-op. */
-  transactionId: string
+  transaction_id?: string
+  /** @deprecated Send `subscription_id`. */
+  subscriptionId?: string
+  /** @deprecated Send `metric_code`. */
+  metricCode?: string
+  /** @deprecated Send `transaction_id`. */
+  transactionId?: string
 }
 
 // ── rating (period preview) ───────────────────────────────────────────────────
 
 /** One rated usage line: the aggregated quantity × the plan's per-unit charge. */
-export interface RatedLine {
-  metricCode: string
+export interface RatedLineDto {
+  metric_code: string
   aggregation: Aggregation
   quantity: number
+  unit_amount_cents: number
+  amount_cents: number
+}
+export interface RatedLineDeprecated {
+  /** @deprecated Read `metric_code`. */
+  metricCode: string
+  /** @deprecated Read `unit_amount_cents`. */
   unitAmountCents: number
+  /** @deprecated Read `amount_cents`. */
   amountCents: number
 }
+export type RatedLine = RatedLineDto & RatedLineDeprecated
 
 /** What a subscription's period would bill: base fee + rated usage lines. */
-export interface PeriodRating {
-  subscriptionId: string
-  planCode: string
+export interface PeriodRatingDto {
+  subscription_id: string
+  plan_code: string
   currency: string
   period: number
+  period_start: number
+  period_end: number
+  base_amount_cents: number
+  lines: RatedLineDto[]
+  total_cents: number
+}
+export interface PeriodRatingDeprecated {
+  /** @deprecated Read `subscription_id`. */
+  subscriptionId: string
+  /** @deprecated Read `plan_code`. */
+  planCode: string
+  /** @deprecated Read `period_start`. */
   periodStart: number
+  /** @deprecated Read `period_end`. */
   periodEnd: number
+  /** @deprecated Read `base_amount_cents`. */
   baseAmountCents: number
-  lines: RatedLine[]
+  /** @deprecated Read `total_cents`. */
   totalCents: number
 }
+export type PeriodRating = Omit<PeriodRatingDto, 'lines'> & { lines: RatedLine[] } & PeriodRatingDeprecated
 
 // ── period close (invoicing) ──────────────────────────────────────────────────
 
@@ -238,33 +371,53 @@ export interface CloseRow {
 }
 
 /** The outcome of closing one subscription-period. */
-export interface CloseResult {
-  subscriptionId: string
-  subscriptionShortId: string
+export interface CloseResultDto {
+  subscription_id: string
+  subscription_short_id: string
   period: number
-  invoiceId: string | null
-  invoiceNumber: number | null
-  totalCents: number
+  invoice_id: string | null
+  invoice_number: number | null
+  total_cents: number
   currency: string
   /** `closed` = invoiced this run; `skipped` = already closed or not yet due. */
   status: 'closed' | 'skipped'
   reason?: string
 }
+export interface CloseResultDeprecated {
+  /** @deprecated Read `subscription_id`. */
+  subscriptionId: string
+  /** @deprecated Read `subscription_short_id`. */
+  subscriptionShortId: string
+  /** @deprecated Read `invoice_id`. */
+  invoiceId: string | null
+  /** @deprecated Read `invoice_number`. */
+  invoiceNumber: number | null
+  /** @deprecated Read `total_cents`. */
+  totalCents: number
+}
+export type CloseResult = CloseResultDto & CloseResultDeprecated
 
-export interface CloseReport {
+export interface CloseReportDto {
   /** Whether a distributed lock was held for the run (false = lock not configured). */
   locked: boolean
-  closed: CloseResult[]
-  skipped: CloseResult[]
+  closed: CloseResultDto[]
+  skipped: CloseResultDto[]
 }
+export type CloseReport = { locked: boolean; closed: CloseResult[]; skipped: CloseResult[] }
 
 export interface ClosePeriodsInput {
   /** Close a single subscription (ref); omit to close every due active subscription. */
-  subscriptionId?: string
+  subscription_id?: string
   /** Close the current period even if it has not ended yet. */
   force?: boolean
   /** Treat this epoch-ms as "now" for the due check (default: now). */
-  asOf?: number
+  as_of?: number
   /** Invoice due date, epoch ms. */
+  due_at?: number
+  /** @deprecated Send `subscription_id`. */
+  subscriptionId?: string
+  /** @deprecated Send `as_of`. */
+  asOf?: number
+  /** @deprecated Send `due_at`. */
   dueAt?: number
 }

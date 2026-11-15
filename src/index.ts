@@ -5,6 +5,7 @@ import type { Redis } from 'ioredis'
 import { createEnv } from '@baseworks/sdk'
 import { createApp, registerDefinitions } from './app.js'
 import { openLockCache } from './lib/cache.js'
+import { orgAccess, registerWithOrg } from './lib/org.js'
 
 const env = createEnv()
 const fb = env.service('foldbase')
@@ -29,7 +30,11 @@ const kv = await openLockCache(() => env.kv<Redis>(kvBinding))
 
 const root = new Hono()
 root.use('*', logger())
-root.route('/', createApp(fb, { orgBaseUrl, customersBaseUrl, invoiceBaseUrl, kv }))
+// What a person may do here is org-service's to say. This service tells it what its actions ask for, in the
+// background: it does not wait and does not fail without it, and until it succeeds people are refused.
+const org = orgAccess(orgBaseUrl)
+root.route('/', createApp(fb, { orgBaseUrl, customersBaseUrl, invoiceBaseUrl, kv, org }))
+void registerWithOrg(org)
 
 const port = Number(env.var('PORT') ?? 3000)
 serve({ fetch: root.fetch, port }, () => console.log(`billing-service listening on :${port}  (org PDP: ${orgBaseUrl}, lock: ${kv ? `redis (${kvBinding})` : 'none'})`))

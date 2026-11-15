@@ -50,10 +50,26 @@ export const resolvers = {
   Customer: {
     // No server-side customer filter yet → list + filter (v1).
     subscriptions: async (parent: { id: string }, _: unknown, ctx: BillingGraphContext) =>
-      (await ctx.billing.listSubscriptions()).filter((s) => s.customerId === parent.id),
+      (await ctx.billing.listSubscriptions()).filter((s) => s.customer_id === parent.id),
+  },
+  // The schema is camelCase (that contract's own); the data is snake_case.
+  RatedLine: {
+    metricCode: (l: { metric_code: string }) => l.metric_code,
+    unitAmountCents: (l: { unit_amount_cents: number }) => l.unit_amount_cents,
+    amountCents: (l: { amount_cents: number }) => l.amount_cents,
+  },
+  PeriodRating: {
+    baseAmountCents: (r: { base_amount_cents: number }) => r.base_amount_cents,
+    totalCents: (r: { total_cents: number }) => r.total_cents,
+    periodStart: (r: { period_start: number }) => r.period_start,
+    periodEnd: (r: { period_end: number }) => r.period_end,
   },
   Subscription: {
-    customer: (parent: Subscription, _: unknown, ctx: BillingGraphContext) => ctx.customerLoader.load(parent.customerId),
+    shortId: (p: Subscription) => p.short_id,
+    planCode: (p: Subscription) => p.plan_code,
+    currentPeriodStart: (p: Subscription) => p.current_period_start,
+    currentPeriodEnd: (p: Subscription) => p.current_period_end,
+    customer: (parent: Subscription, _: unknown, ctx: BillingGraphContext) => ctx.customerLoader.load(parent.customer_id),
     rating: (parent: Subscription, _: unknown, ctx: BillingGraphContext) => ctx.billing.rateSubscription(parent.id).catch(() => null),
   },
 }
