@@ -1,0 +1,273 @@
+/**
+ * The billing tools for an MCP server (`@baseworks/mcp`), over the same typed client the CLI uses: a tool is a thin
+ * wrapper over billing-service's `/api`, so it can never do what the API would refuse. `permission` is the name the
+ * service registered with org-service (`billing.read`, `billing.subscribe`, …), used to hide a tool from somebody who
+ * may not use it.
+ *
+ *   import { billingTools } from '@baseworks/billing/mcp'
+ *   composeTools(billingTools())
+ *   // ctx.clients.billing is a BillingClient built from the realm token
+ *
+ * Money is integer cents everywhere. The price list (metrics, plans) and the close are separate permissions from
+ * subscribing and metering, so an organization can let a model look after customers and usage and keep the prices and
+ * the invoicing to its administrators. What only a payment provider may report (a subscription's state at Stripe) has
+ * no tool.
+ */
+import { z } from 'zod'
+import { defineTool, type McpTool } from '@baseworks/mcp'
+import type { BillingClient } from './client.js'
+
+/** What `ctx.clients` must hold for these tools. */
+export interface BillingMcpClients { billing: BillingClient }
+
+const REF = z.string().min(1).describe('The subscription\'s id or its short id.')
+const customer_id = z.string().min(1).describe('The customer: its id, short id or your own external id in the customer directory (see customers_list). It must exist.')
+const plan_ref = z.string().min(1).describe('The plan: its id, short id or its code (see billing_list_plans).')
+const Charge = z.object({
+  metric_code: z.string().min(1).describe('The code of a metric that exists (see billing_list_metrics).'),
+  unit_amount_cents: z.number().int().min(0).describe('Price of one aggregated unit in integer cents: 0.02 per call is 2.'),
+})
+const Aggregation = z.enum(['count', 'sum', 'max']).describe('How readings of the metric combine over a period: count (the number of readings, quantity ignored), sum (their total) or max (the peak).')
+
+export function billingTools(): McpTool<BillingMcpClients>[] {
+  return [
+    defineTool({
+      name: 'billing_list_metrics',
+      title: 'List billable metrics',
+      description:
+        'Lists the organization\'s billable metrics: what can be metered and how its readings combine (`aggregation`: count, sum or max). A plan charges per unit of a metric, and usage is recorded against its `code`. ' +
+        'Returns `{ metrics }`, newest first. Read only.',
+      input: z.object({}),
+      access: 'read',
+      permission: 'billing.read',
+      run: async (ctx: { clients: BillingMcpClients }) => ({ metrics: await ctx.clients.billing.listMetrics() }),
+    }),
+
+    defineTool({
+      name: 'billing_list_plans',
+      title: 'List plans',
+      description:
+        'Lists the organization\'s plans: each has a currency, a recurring base fee (`base_amount_cents`, 0 for usage-only) and `charges`, a per-unit price for each metered metric. Money is integer cents. ' +
+        'A subscription is a customer on one of these. Returns `{ plans }`. Read only.',
+      input: z.object({}),
+      access: 'read',
+      permission: 'billing.read',
+      run: async (ctx: { clients: BillingMcpClients }) => ({ plans: await ctx.clients.billing.listPlans() }),
+    }),
+
+    defineTool({
+      name: 'billing_get_plan',
+      title: 'Get one plan',
+      description: 'Returns one plan in full, with every charge. `ref` is the plan\'s id, short id or code. Fails with `not_found` if there is no such plan. Read only.',
+      input: z.object({ ref: plan_ref }),
+      access: 'read',
+      permission: 'billing.read',
+      run: async (ctx: { clients: BillingMcpClients }, a: { ref: string }) => ({ plan: await ctx.clients.billing.getPlan(a.ref) }),
+    }),
+
+    defineTool({
+      name: 'billing_list_subscriptions',
+      title: 'List subscriptions',
+      description:
+        'Lists subscriptions, newest first. Narrow with `status` (incomplete: waiting for a payment provider\'s first payment; active; past_due: the provider could not collect; canceled) or with `customer` to ask "what is this customer on". ' +
+        'Each has its plan, the current period (`current_period_start`, `current_period_end`, epoch milliseconds), who collects the money (`collection`: invoice at period close, or a payment provider) and, once ended, `ended_reason`. Returns `{ subscriptions }`. Read only.',
+      input: z.object({
+        status: z.enum(['incomplete', 'active', 'past_due', 'canceled']).optional().describe('Only subscriptions in this status.'),
+        customer: z.string().min(1).optional().describe('One customer: its id, short id or external id.'),
+      }),
+      access: 'read',
+      permission: 'billing.read',
+      run: async (ctx: { clients: BillingMcpClients }, a: { status?: string; customer?: string }) => ({
+        subscriptions: await ctx.clients.billing.listSubscriptions({ ...(a.status ? { status: a.status } : {}), ...(a.customer ? { customer: a.customer } : {}) }),
+      }),
+    }),
+
+    defineTool({
+      name: 'billing_get_subscription',
+      title: 'Get one subscription',
+      description: 'Returns one subscription in full. `ref` is its id or short id. Fails with `not_found` if there is no such subscription. Read only.',
+      input: z.object({ ref: REF }),
+      access: 'read',
+      permission: 'billing.read',
+      run: async (ctx: { clients: BillingMcpClients }, a: { ref: string }) => ({ subscription: await ctx.clients.billing.getSubscription(a.ref) }),
+    }),
+
+    defineTool({
+      name: 'billing_list_usage',
+      title: 'List recorded usage',
+      description:
+        'Lists the usage readings recorded against a subscription, newest first: the metric, the quantity, the period it belongs to and the `transaction_id` it was recorded under. ' +
+        'Give `period` (the period start, epoch milliseconds, as in the subscription\'s `current_period_start`) for one period only. Read only.',
+      input: z.object({
+        subscription_id: REF,
+        period: z.number().int().optional().describe('A period start in epoch milliseconds; omit for every period.'),
+      }),
+      access: 'read',
+      permission: 'billing.read',
+      run: async (ctx: { clients: BillingMcpClients }, a: { subscription_id: string; period?: number }) => ({
+        usage: await ctx.clients.billing.listUsage({ subscription_id: a.subscription_id, ...(a.period !== undefined ? { period: a.period } : {}) }),
+      }),
+    }),
+
+    defineTool({
+      name: 'billing_rate_subscription',
+      title: 'Preview what a period would bill',
+      description:
+        'Rates a subscription\'s period without invoicing anything: the plan\'s base fee plus, for each charge, the metric\'s aggregated usage times its unit price. Returns the `lines` and `total_cents`. ' +
+        'Defaults to the current period; give `period` (a period start, epoch milliseconds) for another. Use it to answer "what will this customer be billed" before a close. Read only.',
+      input: z.object({ ref: REF, period: z.number().int().optional().describe('A period start in epoch milliseconds; default the current period.') }),
+      access: 'read',
+      permission: 'billing.read',
+      run: async (ctx: { clients: BillingMcpClients }, a: { ref: string; period?: number }) => ({
+        rating: await ctx.clients.billing.rateSubscription(a.ref, a.period !== undefined ? { period: a.period } : {}),
+      }),
+    }),
+
+    defineTool({
+      name: 'billing_create_subscription',
+      title: 'Subscribe a customer to a plan',
+      description:
+        'Puts a customer on a plan and returns the subscription. WRITES. A customer has at most one live subscription: a second is refused with `already_subscribed` (change its plan instead). ' +
+        'The customer must exist (an unknown one is `customer_not_found`) and so must the plan (`plan_not_found`). By default the money is collected by an invoice at period close and the subscription is active at once; ' +
+        'with `collection: "provider"` a payment provider collects, and a paid plan waits (`incomplete`) until the provider reports the first payment.',
+      input: z.object({
+        customer_id,
+        plan_id: plan_ref,
+        collection: z.enum(['invoice', 'provider']).optional().describe('Who collects: invoice (default) or provider.'),
+      }),
+      access: 'write',
+      permission: 'billing.subscribe',
+      run: async (ctx: { clients: BillingMcpClients }, a: { customer_id: string; plan_id: string; collection?: 'invoice' | 'provider' }) => ({
+        subscription: await ctx.clients.billing.createSubscription(a),
+      }),
+    }),
+
+    defineTool({
+      name: 'billing_change_plan',
+      title: 'Move a subscription to another plan',
+      description:
+        'Moves an invoice-collected subscription to another plan: from the next close on, the period is rated at the new plan. WRITES. ' +
+        'A subscription a payment provider collects changes plan at the provider, never here: it is refused with `managed_by_provider`. A canceled one is refused with `already_canceled`.',
+      input: z.object({ ref: REF, plan_id: plan_ref }),
+      access: 'write',
+      permission: 'billing.subscribe',
+      run: async (ctx: { clients: BillingMcpClients }, a: { ref: string; plan_id: string }) => ({
+        subscription: await ctx.clients.billing.changeSubscriptionPlan(a.ref, a.plan_id),
+      }),
+    }),
+
+    defineTool({
+      name: 'billing_cancel_subscription',
+      title: 'Cancel a subscription',
+      description:
+        'Ends a subscription now and returns it. WRITES, and it cannot be undone: the customer would have to be subscribed again. Ask the user to confirm first. ' +
+        'Give a `reason`, kept on the record. A subscription a payment provider collects is refused with `managed_by_provider` (it ends at the provider); an ended one with `already_canceled`.',
+      input: z.object({ ref: REF, reason: z.string().optional().describe('Why it is ended; kept on the record.') }),
+      access: 'write',
+      permission: 'billing.subscribe',
+      run: async (ctx: { clients: BillingMcpClients }, a: { ref: string; reason?: string }) => ({
+        subscription: await ctx.clients.billing.cancelSubscription(a.ref, a.reason),
+      }),
+    }),
+
+    defineTool({
+      name: 'billing_record_usage',
+      title: 'Record usage',
+      description:
+        'Records one metered reading against a subscription and returns it. WRITES. `transaction_id` is your idempotency key, unique per subscription: sending the same one again changes nothing, so a retry is safe. ' +
+        'The metric must exist (`unknown_metric`) and the subscription must not be canceled (`subscription_canceled`). The quantity is not negative and may be fractional; a `count` metric ignores it. ' +
+        'The reading lands in the subscription\'s current period and is billed at the next close.',
+      input: z.object({
+        subscription_id: REF,
+        metric_code: z.string().min(1).describe('The code of a metric that exists (see billing_list_metrics).'),
+        quantity: z.number().nonnegative().describe('How much was used, e.g. 120 requests or 0.5 GB.'),
+        transaction_id: z.string().min(1).describe('Your own unique id for this reading; makes a retry safe.'),
+      }),
+      access: 'write',
+      permission: 'billing.meter',
+      run: async (ctx: { clients: BillingMcpClients }, a: { subscription_id: string; metric_code: string; quantity: number; transaction_id: string }) => ({
+        usage: await ctx.clients.billing.recordUsage(a),
+      }),
+    }),
+
+    defineTool({
+      name: 'billing_create_metric',
+      title: 'Define a billable metric',
+      description:
+        'Defines something that can be metered and returns it. WRITES to the organization\'s price list. `code` is unique in the organization (a taken one is `code_taken`) and is what plans and usage refer to. ' +
+        '`aggregation` says how readings combine over a period: count, sum or max. A metric charges nothing until a plan has a charge on it.',
+      input: z.object({
+        code: z.string().min(1).describe('A short unique code, e.g. api_calls.'),
+        name: z.string().min(1).describe('A display name.'),
+        aggregation: Aggregation,
+        unit: z.string().optional().describe('A display unit, e.g. requests or GB.'),
+      }),
+      access: 'write',
+      permission: 'billing.configure',
+      run: async (ctx: { clients: BillingMcpClients }, a: { code: string; name: string; aggregation: 'count' | 'sum' | 'max'; unit?: string }) => ({
+        metric: await ctx.clients.billing.createMetric(a),
+      }),
+    }),
+
+    defineTool({
+      name: 'billing_create_plan',
+      title: 'Create a plan',
+      description:
+        'Creates a plan and returns it. WRITES to the organization\'s price list; the prices are the seller\'s decision, so confirm them with the user. `code` is unique (`code_taken`). ' +
+        'A plan is a recurring base fee plus a per-unit `charges` entry for each metered metric; every charge must name a metric that exists (`unknown_metric`). Money is integer cents: 29.00 is 2900. ' +
+        'The only interval is monthly. A plan with no base fee and no charges is a free plan.',
+      input: z.object({
+        code: z.string().min(1).describe('A short unique code, e.g. pro.'),
+        name: z.string().min(1).describe('A display name.'),
+        currency: z.string().length(3).describe('ISO 4217 code, e.g. EUR, USD, TRY.'),
+        base_amount_cents: z.number().int().min(0).optional().describe('The recurring base fee in integer cents; default 0 (usage only).'),
+        charges: z.array(Charge).optional().describe('A per-unit price for each metered metric.'),
+      }),
+      access: 'write',
+      permission: 'billing.configure',
+      run: async (ctx: { clients: BillingMcpClients }, a: { code: string; name: string; currency: string; base_amount_cents?: number; charges?: z.infer<typeof Charge>[] }) => ({
+        plan: await ctx.clients.billing.createPlan(a),
+      }),
+    }),
+
+    defineTool({
+      name: 'billing_update_plan',
+      title: 'Edit a plan',
+      description:
+        'Changes a plan\'s name, base fee and/or REPLACES all its charges, and returns it. WRITES to the price list; confirm with the user. Send the full new list of charges, not a delta. ' +
+        'It changes what the next close rates for every subscription on the plan; periods already closed are not touched. Nothing to change is refused.',
+      input: z.object({
+        ref: plan_ref,
+        name: z.string().min(1).optional(),
+        base_amount_cents: z.number().int().min(0).optional().describe('The new recurring base fee in integer cents.'),
+        charges: z.array(Charge).optional().describe('The complete new set of charges.'),
+      }),
+      access: 'write',
+      permission: 'billing.configure',
+      async run(ctx: { clients: BillingMcpClients }, a: { ref: string; name?: string; base_amount_cents?: number; charges?: z.infer<typeof Charge>[] }) {
+        const { ref, ...patch } = a
+        if (Object.keys(patch).length === 0) throw Object.assign(new Error('Send name, base_amount_cents and/or charges'), { code: 'nothing_to_update', status: 400 })
+        return { plan: await ctx.clients.billing.updatePlan(ref, patch) }
+      },
+    }),
+
+    defineTool({
+      name: 'billing_close_periods',
+      title: 'Close periods and raise invoices',
+      description:
+        'Rates every subscription whose period has ended and raises and FINALIZES one invoice for each (invoice-service numbers it and it is owed). WRITES, and the invoices cannot be undone, only voided: ask the user to confirm first, and use billing_rate_subscription to show them what is due. ' +
+        'It is safe to run twice: a period is closed once, a second run skips it (`already_closed`). Subscriptions a payment provider collects are skipped. ' +
+        'Give `subscription_id` for one subscription only; `force` closes the current period before it ends (invoice only, the period does not roll). `due_at` is the invoices\' due date in epoch milliseconds. Returns `report` with `closed` and `skipped` entries.',
+      input: z.object({
+        subscription_id: REF.optional().describe('One subscription; omit for every one that is due.'),
+        force: z.boolean().optional().describe('Close the current period although it has not ended.'),
+        due_at: z.number().int().optional().describe('Due date of the invoices, epoch milliseconds.'),
+      }),
+      access: 'write',
+      permission: 'billing.close',
+      run: async (ctx: { clients: BillingMcpClients }, a: { subscription_id?: string; force?: boolean; due_at?: number }) => ({
+        report: await ctx.clients.billing.closePeriods(a),
+      }),
+    }),
+  ]
+}
