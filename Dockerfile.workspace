@@ -1,11 +1,11 @@
-# billing-service — baseworks-ts monorepo KÖKÜNDEN build edilir:
+# billing-service — built from the baseworks-ts monorepo ROOT:
 #   podman build -f projects/billing-service/Dockerfile.workspace -t billing-service:<tag> .
 #
 # Dockerfile.workspace.dockerignore beside this file keeps local env files and
 # node_modules out of the context.
 #
-# Servis TS kaynaktan (tsx) çalışır: workspace client paketleri (@baseworks/*) tsup ile
-# derlenir, servis kodu derlenmez — dev ile aynı yol, tek derleme adımı.
+# The service runs from TS source (tsx): the workspace client packages (@baseworks/*) are
+# built with tsup, the service code is not — the same path as dev, one build step.
 FROM node:22-alpine AS build
 RUN corepack enable
 WORKDIR /repo
@@ -22,6 +22,8 @@ COPY packages/baseworks-cli ./packages/baseworks-cli
 COPY packages/baseworks-config ./packages/baseworks-config
 COPY packages/baseworks-auth ./packages/baseworks-auth
 COPY packages/baseworks-sdk ./packages/baseworks-sdk
+# @baseworks/billing, @baseworks/invoice and @baseworks/customers all depend on @baseworks/mcp (their /mcp tool sets).
+COPY packages/baseworks-mcp ./packages/baseworks-mcp
 
 # @baseworks/sdk depends on the foldbase, iam and org clients, which live under
 # projects/, and the service itself uses @baseworks/org for its org middleware.
@@ -33,9 +35,11 @@ COPY projects/iam-service/package.json ./projects/iam-service/package.json
 COPY projects/iam-service/clients/ts ./projects/iam-service/clients/ts
 COPY projects/org-service/package.json ./projects/org-service/package.json
 COPY projects/org-service/clients/ts ./projects/org-service/clients/ts
-# A subscription resolves its customer through @baseworks/customers, and the
-# period close raises invoices through @baseworks/invoice: both are workspace
-# members, as is the service's own client (@baseworks/billing).
+# A subscription resolves its customer through @baseworks/customers (which in turn depends on
+# @baseworks/webhooks, webhooks-service's client), and the period close raises invoices through
+# @baseworks/invoice: all are workspace members, as is the service's own client (@baseworks/billing).
+COPY projects/webhooks-service/package.json ./projects/webhooks-service/package.json
+COPY projects/webhooks-service/clients/ts ./projects/webhooks-service/clients/ts
 COPY projects/customers-service/package.json ./projects/customers-service/package.json
 COPY projects/customers-service/clients/ts ./projects/customers-service/clients/ts
 COPY projects/invoice-service/package.json ./projects/invoice-service/package.json
