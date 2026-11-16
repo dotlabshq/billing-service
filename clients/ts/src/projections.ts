@@ -39,6 +39,8 @@ export const readPlans = defineProjection('plans', PlanEvents, (on) => ({
     base_amount_cents: e.base_amount_cents,
     charges: e.charges,
   })),
+  // NULL on plans written before limits existed: no limits.
+  PlanLimitsSet: on.PlanLimitsSet.upsert((e) => ({ limits: e.limits })),
   PlanArchived: on.PlanArchived.delete(),
 }))
 
@@ -74,6 +76,8 @@ export const readSubscriptions = defineProjection('subscriptions', SubscriptionE
     plan_code: e.plan_code,
     currency: e.currency,
   })),
+  // NULL on subscriptions without an override.
+  SubscriptionLimitsSet: on.SubscriptionLimitsSet.upsert((e) => ({ limits_override: e.limits_override })),
   SubscriptionCancelAtPeriodEndSet: on.SubscriptionCancelAtPeriodEndSet.upsert((e) => ({
     cancel_at_period_end: e.cancel_at_period_end,
   })),

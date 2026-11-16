@@ -13,10 +13,15 @@ import { StoreError, type Store, type Invoicer } from '../store.js'
 const Agg = z.enum(['count', 'sum', 'max'])
 const ChargeSchema = z.object({ metric_code: z.string().min(1), unit_amount_cents: z.number().int().min(0) })
 
+/** Limits as data: free-form keys, non-negative integers, null = unlimited (the store checks the same, and stores nothing otherwise). */
+const Limits = z.record(z.string().regex(/^[a-z][a-z0-9_]{0,31}$/), z.number().int().min(0).nullable())
+  .refine((l) => Object.keys(l).length <= 32, { message: 'At most 32 limits' })
+const SubLimits = z.object({ limits_override: Limits.nullable() })
+
 const CreateMetric = z.object({ code: z.string().min(1), name: z.string().min(1), aggregation: Agg, unit: z.string().optional() })
 const UpdateMetric = z.object({ name: z.string().min(1).optional(), aggregation: Agg.optional(), unit: z.string().optional() }).refine((d) => Object.keys(d).length > 0, { message: 'Provide a field' })
-const CreatePlan = z.object({ code: z.string().min(1), name: z.string().min(1), currency: z.string().length(3), interval: z.enum(['monthly']).optional(), base_amount_cents: z.number().int().min(0).optional(), charges: z.array(ChargeSchema).optional() })
-const UpdatePlan = z.object({ name: z.string().min(1).optional(), base_amount_cents: z.number().int().min(0).optional(), charges: z.array(ChargeSchema).optional() }).refine((d) => Object.keys(d).length > 0, { message: 'Provide a field' })
+const CreatePlan = z.object({ code: z.string().min(1), name: z.string().min(1), currency: z.string().length(3), interval: z.enum(['monthly']).optional(), base_amount_cents: z.number().int().min(0).optional(), charges: z.array(ChargeSchema).optional(), limits: Limits.optional() })
+const UpdatePlan = z.object({ name: z.string().min(1).optional(), base_amount_cents: z.number().int().min(0).optional(), charges: z.array(ChargeSchema).optional(), limits: Limits.optional() }).refine((d) => Object.keys(d).length > 0, { message: 'Provide a field' })
 const CreateSub = z.object({ customer_id: z.string().min(1), plan_id: z.string().min(1), collection: z.enum(['invoice', 'provider']).optional() })
 const CancelSub = z.object({ reason: z.string().optional() })
 const ChangePlan = z.object({ plan_id: z.string().min(1) })
@@ -165,6 +170,11 @@ export function billingRouter(store: Store, orgBaseUrl: string, customersBaseUrl
     const customer = await resolveCustomer(orgOf(c), realmOf(c), input.customer_id).catch(fail)
     const subscription = await store.createSubscription(orgOf(c), { customer_id: customer.id, customer_name: customer.name, plan_ref: input.plan_id, ...(input.collection ? { collection: input.collection } : {}) }, auditOf(c, { org_id: orgOf(c) })).catch(fail)
     return c.json({ subscription }, 201)
+  })
+  // A deal with one customer: limits that win over the plan's. The price list's permission, not the member's.
+  app.patch('/subscriptions/:ref', configure, body(SubLimits), async (c) => {
+    const subscription = await store.setSubscriptionLimits(orgOf(c), c.req.param('ref'), c.req.valid('json').limits_override, auditOf(c, { org_id: orgOf(c) })).catch(fail)
+    return c.json({ subscription })
   })
   app.post('/subscriptions/:ref/cancel', subscribe, body(CancelSub), async (c) => {
     const subscription = await store.cancelSubscription(orgOf(c), c.req.param('ref'), c.req.valid('json').reason ?? '', auditOf(c, { org_id: orgOf(c) })).catch(fail)

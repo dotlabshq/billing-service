@@ -23,6 +23,8 @@ const fake = {
   createMetric: async (a: unknown) => { calls.push(['createMetric', a]); return { id: 'm9', ...(a as object) } },
   createPlan: async (a: unknown) => { calls.push(['createPlan', a]); return { id: 'p9', ...(a as object) } },
   updatePlan: async (ref: string, a: unknown) => { calls.push(['updatePlan', ref, a]); return { id: ref } },
+  setPlanLimits: async (ref: string, l: unknown) => { calls.push(['setPlanLimits', ref, l]); return { id: ref, limits: l } },
+  setSubscriptionLimits: async (ref: string, l: unknown) => { calls.push(['setSubscriptionLimits', ref, l]); return { id: ref, limits_override: l } },
   closePeriods: async (a: unknown) => { calls.push(['closePeriods', a]); return { locked: false, closed: [], skipped: [] } },
 }
 
@@ -50,9 +52,10 @@ describe('the tool set', () => {
       ['billing_create_subscription', 'write', 'billing.subscribe'], ['billing_change_plan', 'write', 'billing.subscribe'], ['billing_cancel_subscription', 'write', 'billing.subscribe'],
       ['billing_record_usage', 'write', 'billing.meter'],
       ['billing_create_metric', 'write', 'billing.configure'], ['billing_create_plan', 'write', 'billing.configure'], ['billing_update_plan', 'write', 'billing.configure'],
+      ['billing_set_plan_limits', 'write', 'billing.configure'], ['billing_set_subscription_limits', 'write', 'billing.configure'],
       ['billing_close_periods', 'write', 'billing.close'],
     ])
-    expect(composeTools(tools)).toHaveLength(15)
+    expect(composeTools(tools)).toHaveLength(17)
     expect(() => composeTools(tools, billingTools())).toThrow(/duplicate/)
   })
   it('permission names are the ones billing-service registers, with the access it registers for them', async () => {
@@ -73,14 +76,20 @@ describe('the tool set', () => {
     expect(d['billing_close_periods']).toMatch(/confirm/i)
     expect(d['billing_close_periods']).toMatch(/safe to run twice/)
     expect(d['billing_create_plan']).toMatch(/integer cents/)
+    expect(d['billing_list_plans']).toMatch(/limits/)
+    expect(d['billing_list_subscriptions']).toMatch(/limits_override/)
+    expect(d['billing_get_subscription']).toMatch(/limits_override/)
+    expect(d['billing_set_plan_limits']).toMatch(/REPLACES/)
+    expect(d['billing_set_plan_limits']).toMatch(/enforces nothing/)
+    expect(d['billing_set_subscription_limits']).toMatch(/wins over/)
     for (const t of billingTools()) expect(t.description.length, t.name).toBeGreaterThan(100)
   })
 })
 
 describe('through a real MCP client', () => {
-  it('lists the fifteen tools; reads are hinted read-only, writes are not', async () => {
+  it('lists the seventeen tools; reads are hinted read-only, writes are not', async () => {
     const t = (await (await session()).listTools()).tools
-    expect(t).toHaveLength(15)
+    expect(t).toHaveLength(17)
     expect(t.find((x) => x.name === 'billing_get_plan')!.annotations).toMatchObject({ readOnlyHint: true })
     for (const n of ['billing_create_subscription', 'billing_record_usage', 'billing_close_periods']) expect(t.find((x) => x.name === n)!.annotations, n).toMatchObject({ readOnlyHint: false })
     expect((t.find((x) => x.name === 'billing_create_subscription')!.inputSchema as { required?: string[] }).required).toEqual(['customer_id', 'plan_id'])
@@ -163,6 +172,22 @@ describe('through a real MCP client', () => {
     for (const [name, bad] of [['billing_create_metric', { code: 'x', name: 'X', aggregation: 'avg' }], ['billing_create_plan', { ...plan, currency: 'EURO' }], ['billing_create_plan', { ...plan, base_amount_cents: 1.5 }], ['billing_create_plan', { ...plan, charges: [{ metric_code: 'a', unit_amount_cents: -1 }] }]] as const) {
       expect(await refused(c, name, bad), `${name} ${JSON.stringify(bad)}`).toBeTruthy()
     }
+    expect(calls).toEqual([])
+  })
+
+  it('limits: plan and customer, replaced whole, null clears an override; bad shapes are refused before the API', async () => {
+    const c = await session()
+    await c.callTool({ name: 'billing_set_plan_limits', arguments: { ref: 'pro', limits: { projects: 3, seats: null } } })
+    await c.callTool({ name: 'billing_set_subscription_limits', arguments: { ref: 's1', limits_override: { seats: 10 } } })
+    await c.callTool({ name: 'billing_set_subscription_limits', arguments: { ref: 's1', limits_override: null } })
+    expect(calls).toEqual([['setPlanLimits', 'pro', { projects: 3, seats: null }], ['setSubscriptionLimits', 's1', { seats: 10 }], ['setSubscriptionLimits', 's1', null]])
+    calls.length = 0
+    const many = Object.fromEntries(Array.from({ length: 33 }, (_, i) => [`k${i}`, 1]))
+    for (const [name, bad] of [
+      ['billing_set_plan_limits', { ref: 'pro', limits: { Projects: 1 } }], ['billing_set_plan_limits', { ref: 'pro', limits: { a: -1 } }], ['billing_set_plan_limits', { ref: 'pro', limits: { a: 1.5 } }],
+      ['billing_set_plan_limits', { ref: 'pro', limits: many }], ['billing_set_plan_limits', { ref: 'pro' }], ['billing_set_subscription_limits', { ref: 's1', limits_override: { 'a b': 1 } }],
+      ['billing_set_subscription_limits', { ref: 's1' }],
+    ] as const) expect(await refused(c, name, bad), `${name} ${JSON.stringify(bad).slice(0, 50)}`).toBeTruthy()
     expect(calls).toEqual([])
   })
 

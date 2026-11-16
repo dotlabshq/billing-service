@@ -3,7 +3,7 @@ import {
   oldNamesOnCloseReport, oldNamesOnMetric, oldNamesOnPlan, oldNamesOnRating, oldNamesOnSubscription, oldNamesOnUsage,
 } from './compat.js'
 import type {
-  Metric, Plan, Subscription, Usage, PeriodRating, CloseReport, ClosePeriodsInput,
+  Metric, Plan, Subscription, Usage, PeriodRating, CloseReport, ClosePeriodsInput, Limits,
   CreateMetricInput, UpdateMetricInput,
   CreatePlanInput, UpdatePlanInput,
   CreateSubscriptionInput, RecordUsageInput, ProviderSubscriptionState,
@@ -18,7 +18,7 @@ export type {
   RatedLine, RatedLineDto, RatedLineDeprecated,
   PeriodRating, PeriodRatingDto, PeriodRatingDeprecated,
   CloseResult, CloseResultDto, CloseResultDeprecated, CloseReport, CloseReportDto, ClosePeriodsInput,
-  Aggregation, Interval, SubscriptionStatus, Collection,
+  Aggregation, Interval, SubscriptionStatus, Collection, Limits,
   MetricRow, PlanRow, SubscriptionRow, UsageRow, CloseRow,
   CreateMetricInput, UpdateMetricInput, CreatePlanInput, UpdatePlanInput,
   CreateSubscriptionInput, RecordUsageInput, ProviderSubscriptionState,
@@ -141,6 +141,10 @@ export class BillingClient {
   async updatePlan(ref: string, input: UpdatePlanInput): Promise<Plan> {
     return oldNamesOnPlan((await this.api<{ plan: Plan }>('PATCH', `/plans/${ref}`, newNamesOnPlan(input))).plan)
   }
+  /** REPLACES the plan's limits (`{}` clears them). Needs `billing.configure`. Applies to its subscriptions at once. */
+  async setPlanLimits(ref: string, limits: Limits): Promise<Plan> {
+    return this.updatePlan(ref, { limits })
+  }
   async deletePlan(ref: string): Promise<void> {
     await this.api('DELETE', `/plans/${ref}`)
   }
@@ -163,6 +167,13 @@ export class BillingClient {
   }
   async cancelSubscription(ref: string, reason?: string): Promise<Subscription> {
     return oldNamesOnSubscription((await this.api<{ subscription: Subscription }>('POST', `/subscriptions/${ref}/cancel`, { reason: reason ?? '' })).subscription)
+  }
+  /**
+   * Set what is different for one customer: `limits_override` wins over the plan's limits per key (`null` for a key is
+   * unlimited), `null` or `{}` clears the override. Needs `billing.configure`.
+   */
+  async setSubscriptionLimits(ref: string, limits_override: Limits | null): Promise<Subscription> {
+    return oldNamesOnSubscription((await this.api<{ subscription: Subscription }>('PATCH', `/subscriptions/${ref}`, { limits_override })).subscription)
   }
   /** Move an invoice-collected subscription to another plan (id / short id / code). */
   async changeSubscriptionPlan(ref: string, plan_id: string): Promise<Subscription> {

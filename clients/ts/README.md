@@ -66,6 +66,24 @@ Errors throw `BillingError` (`.status`, `.code`): `409 code_taken`,
 `409 already_canceled`, `409 subscription_canceled` (usage on a canceled sub),
 `403 forbidden` with `permission` (the action org-service says the caller lacks: `billing.read`, `.subscribe`, `.meter`, `.configure`, `.close`).
 
+## Limits (1.1.0)
+
+Plans carry `limits` and subscriptions `limits` + `limits_override`: `Limits = Record<string, number | null>` (keys
+`^[a-z][a-z0-9_]{0,31}$`, at most 32; non-negative integers; `null` = unlimited; an absent key = the product decides). billing
+stores and answers, it enforces nothing.
+
+```ts
+await billing.createPlan({ code: 'team', name: 'Team', currency: 'EUR', limits: { projects: 5, seats: 10 } })
+await billing.setPlanLimits('team', { projects: 9, seats: null })      // replaces the whole map; {} clears; needs billing.configure
+await billing.updatePlan('team', { limits: { projects: 9 } })          // the same, through updatePlan
+await billing.setSubscriptionLimits(sub.id, { seats: 50 })             // one customer's deal; null clears
+const s = await billing.getSubscription(sub.id)
+// s.limits          → the plan's current limits with the override over them, per key
+// s.limits_override → { seats: 50 }
+```
+
+A bad shape throws `BillingError` `400 bad_limits` and nothing is stored. A plan change reaches its subscriptions at once.
+
 ## Deprecated names (0.3 → 0.4)
 
 Until 0.4.0 the wire was camelCase. Every camelCase name the client exposed stays, **deprecated**, so a service that has not
@@ -120,7 +138,7 @@ composeTools(customersTools(), invoiceTools(), billingTools())
 | `billing_list_metrics`, `billing_list_plans`, `billing_get_plan`, `billing_list_subscriptions`, `billing_get_subscription`, `billing_list_usage`, `billing_rate_subscription` | read | `billing.read` |
 | `billing_create_subscription`, `billing_change_plan`, `billing_cancel_subscription` | write | `billing.subscribe` |
 | `billing_record_usage` | write | `billing.meter` |
-| `billing_create_metric`, `billing_create_plan`, `billing_update_plan` | write | `billing.configure` |
+| `billing_create_metric`, `billing_create_plan`, `billing_update_plan`, `billing_set_plan_limits`, `billing_set_subscription_limits` | write | `billing.configure` |
 | `billing_close_periods` | write | `billing.close` |
 
 Each tool is a thin wrapper over the client, so it can never do what the API would refuse; `permission` is the name the

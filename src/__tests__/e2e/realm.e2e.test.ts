@@ -336,6 +336,8 @@ describe('3. a read-only personal API token', () => {
       ['POST', `/subscriptions/${sid}/cancel`, {}, 'billing.subscribe'],
       ['POST', '/usage', { subscription_id: sid, metric_code: 'api_calls', quantity: 1, transaction_id: 'ro' }, 'billing.meter'],
       ['POST', '/close', { force: true }, 'billing.close'],
+      ['PATCH', '/plans/standard', { limits: { projects: 1 } }, 'billing.configure'],
+      ['PATCH', `/subscriptions/${sid}`, { limits_override: { projects: 1 } }, 'billing.configure'],
     ]
     for (const [m, p, body, permission] of writes) {
       const r = await bill(m, p, { token: roToken.secret, org: 'acme', body })
@@ -386,6 +388,16 @@ describe('4. a write personal API token', () => {
     expect((marker as any).metadata.audit).toMatchObject({ kind: 'human', via: 'token', credential_id: rwToken.id, org_id: A.id })
     const drafted = (await invoiceEvents(A.id)).filter((e) => e.type === 'InvoiceDrafted').at(-1)!
     expect((drafted as any).metadata.audit).toMatchObject({ kind: 'human', via: 'token', credential_id: rwToken.id, org_id: A.id })
+
+    // limits as data: the write token (an administrator's) sets a plan's limits and one customer's override; a member may not
+    const subId = sub.body['subscription'].id
+    expect((await bill('PATCH', '/plans/standard', { token: rwToken.secret, org: 'acme', body: { limits: { projects: 3, seats: 10 } } })).body['plan'].limits).toEqual({ projects: 3, seats: 10 })
+    const set = await bill('PATCH', `/subscriptions/${subId}`, { token: rwToken.secret, org: 'acme', body: { limits_override: { seats: null } } })
+    expect(set.body['subscription']).toMatchObject({ limits: { projects: 3, seats: null }, limits_override: { seats: null } })
+    expect((await bill('PATCH', `/subscriptions/${subId}`, { token: P.bob.session, org: 'acme', body: { limits_override: { seats: 1 } } })).body).toMatchObject({ permission: 'billing.configure' })
+    expect((await bill('GET', `/subscriptions/${subId}`, { token: P.carol.session, org: 'acme' })).body['subscription'].limits).toEqual({ projects: 3, seats: null })
+    const lim = (await billingEvents(A.id)).filter((e) => e.type === 'SubscriptionLimitsSet').at(-1)!
+    expect((lim as any).metadata.audit).toMatchObject({ kind: 'human', via: 'token', credential_id: rwToken.id, org_id: A.id })
   })
 })
 

@@ -27,6 +27,9 @@ const Charge = z.object({
   metric_code: z.string().min(1).describe('The code of a metric that exists (see billing_list_metrics).'),
   unit_amount_cents: z.number().int().min(0).describe('Price of one aggregated unit in integer cents: 0.02 per call is 2.'),
 })
+const Limits = z.record(z.string().regex(/^[a-z][a-z0-9_]{0,31}$/), z.number().int().min(0).nullable())
+  .refine((l) => Object.keys(l).length <= 32, { message: 'At most 32 limits' })
+  .describe('Limits as data: { key: number } with free-form keys (lowercase letters, digits, underscore; start with a letter; at most 32 keys). A value is a non-negative integer, or null for unlimited. A key that is absent says nothing: the product decides. billing stores these and enforces nothing.')
 const Aggregation = z.enum(['count', 'sum', 'max']).describe('How readings of the metric combine over a period: count (the number of readings, quantity ignored), sum (their total) or max (the peak).')
 
 export function billingTools(): McpTool<BillingMcpClients>[] {
@@ -48,7 +51,7 @@ export function billingTools(): McpTool<BillingMcpClients>[] {
       title: 'List plans',
       description:
         'Lists the organization\'s plans: each has a currency, a recurring base fee (`base_amount_cents`, 0 for usage-only) and `charges`, a per-unit price for each metered metric. Money is integer cents. ' +
-        'A subscription is a customer on one of these. Returns `{ plans }`. Read only.',
+        'A subscription is a customer on one of these. Each plan has `limits` ({ key: integer | null }, null = unlimited, `{}` when none; billing only stores them, the product enforces). Returns `{ plans }`. Read only.',
       input: z.object({}),
       access: 'read',
       permission: 'billing.read',
@@ -58,7 +61,7 @@ export function billingTools(): McpTool<BillingMcpClients>[] {
     defineTool({
       name: 'billing_get_plan',
       title: 'Get one plan',
-      description: 'Returns one plan in full, with every charge. `ref` is the plan\'s id, short id or code. Fails with `not_found` if there is no such plan. Read only.',
+      description: 'Returns one plan in full, with every charge. `ref` is the plan\'s id, short id or code. The plan\'s `limits` are included. Fails with `not_found` if there is no such plan. Read only.',
       input: z.object({ ref: plan_ref }),
       access: 'read',
       permission: 'billing.read',
@@ -70,7 +73,7 @@ export function billingTools(): McpTool<BillingMcpClients>[] {
       title: 'List subscriptions',
       description:
         'Lists subscriptions, newest first. Narrow with `status` (incomplete: waiting for a payment provider\'s first payment; active; past_due: the provider could not collect; canceled) or with `customer` to ask "what is this customer on". ' +
-        'Each has its plan, the current period (`current_period_start`, `current_period_end`, epoch milliseconds), who collects the money (`collection`: invoice at period close, or a payment provider) and, once ended, `ended_reason`. Returns `{ subscriptions }`. Read only.',
+        'Each has its plan, the current period (`current_period_start`, `current_period_end`, epoch milliseconds), who collects the money (`collection`: invoice at period close, or a payment provider) and, once ended, `ended_reason`. `limits` is what applies to the customer now: the plan\'s current limits with `limits_override` (set for this customer alone) winning per key; null is unlimited, an absent key is up to the product. Returns `{ subscriptions }`. Read only.',
       input: z.object({
         status: z.enum(['incomplete', 'active', 'past_due', 'canceled']).optional().describe('Only subscriptions in this status.'),
         customer: z.string().min(1).optional().describe('One customer: its id, short id or external id.'),
@@ -85,7 +88,7 @@ export function billingTools(): McpTool<BillingMcpClients>[] {
     defineTool({
       name: 'billing_get_subscription',
       title: 'Get one subscription',
-      description: 'Returns one subscription in full. `ref` is its id or short id. Fails with `not_found` if there is no such subscription. Read only.',
+      description: 'Returns one subscription in full, with `limits` (the plan\'s current limits merged with `limits_override`) and `limits_override`. `ref` is its id or short id. Fails with `not_found` if there is no such subscription. Read only.',
       input: z.object({ ref: REF }),
       access: 'read',
       permission: 'billing.read',
@@ -249,6 +252,33 @@ export function billingTools(): McpTool<BillingMcpClients>[] {
         if (Object.keys(patch).length === 0) throw Object.assign(new Error('Send name, base_amount_cents and/or charges'), { code: 'nothing_to_update', status: 400 })
         return { plan: await ctx.clients.billing.updatePlan(ref, patch) }
       },
+    }),
+
+    defineTool({
+      name: 'billing_set_plan_limits',
+      title: 'Set a plan\'s limits',
+      description:
+        'REPLACES the limits of a plan (send the whole map, not a delta; `{}` clears them) and returns the plan. WRITES to the price list; confirm with the user. ' +
+        'Limits are data the product reads (e.g. { projects: 3, seats: null }, null = unlimited); billing enforces nothing. Keys are lowercase letters, digits and underscores, starting with a letter, at most 32 keys; values are non-negative integers or null. ' +
+        'Every subscription on the plan sees the new limits at once. A bad key or value is refused with `bad_limits` and nothing is stored.',
+      input: z.object({ ref: plan_ref, limits: Limits }),
+      access: 'write',
+      permission: 'billing.configure',
+      run: async (ctx: { clients: BillingMcpClients }, a: { ref: string; limits: Record<string, number | null> }) => ({ plan: await ctx.clients.billing.setPlanLimits(a.ref, a.limits) }),
+    }),
+
+    defineTool({
+      name: 'billing_set_subscription_limits',
+      title: 'Set one customer\'s limits',
+      description:
+        'Sets `limits_override` on a subscription: a deal with this one customer. It REPLACES the previous override (send the whole map; `null` or `{}` clears it) and wins over the plan\'s limits per key, so { seats: null } makes seats unlimited for this customer whatever the plan says. ' +
+        'WRITES; confirm with the user. Returns the subscription with the merged `limits` and `limits_override`. Same shape and rules as a plan\'s limits; a bad one is `bad_limits` and nothing is stored.',
+      input: z.object({ ref: REF, limits_override: Limits.nullable() }),
+      access: 'write',
+      permission: 'billing.configure',
+      run: async (ctx: { clients: BillingMcpClients }, a: { ref: string; limits_override: Record<string, number | null> | null }) => ({
+        subscription: await ctx.clients.billing.setSubscriptionLimits(a.ref, a.limits_override),
+      }),
     }),
 
     defineTool({

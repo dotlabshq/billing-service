@@ -23,6 +23,8 @@ export interface PlanRow {
   interval: Interval
   base_amount_cents: number
   charges: string // JSON
+  /** JSON `{ key: integer | null }`; NULL on plans written before limits existed. */
+  limits: string | null
   created_at: number
   updated_at: number
 }
@@ -78,6 +80,13 @@ export interface ChargeInput {
   unitAmountCents?: number
 }
 
+/**
+ * Limits as data (1.1.0): free-form keys (`^[a-z][a-z0-9_]{0,31}$`, at most 32), a non-negative integer, or `null`
+ * for unlimited. A key that is absent says nothing: the product decides. billing stores and answers; it enforces
+ * nothing and names no product.
+ */
+export type Limits = Record<string, number | null>
+
 export interface PlanDto {
   id: string
   short_id: string
@@ -87,6 +96,8 @@ export interface PlanDto {
   interval: Interval
   base_amount_cents: number
   charges: ChargeDto[]
+  /** The plan's limits; `{}` when it has none. */
+  limits: Limits
   created_at: number
   updated_at: number
 }
@@ -121,6 +132,8 @@ export interface CreatePlanInput {
   interval?: Interval
   base_amount_cents?: number
   charges?: ChargeInput[]
+  /** Optional limits of the plan (needs `billing.configure`, as the rest of the plan). */
+  limits?: Limits
   /** @deprecated Send `base_amount_cents`. */
   baseAmountCents?: number
 }
@@ -128,6 +141,8 @@ export interface UpdatePlanInput {
   name?: string
   base_amount_cents?: number
   charges?: ChargeInput[]
+  /** REPLACES the plan's limits (`{}` clears them). Applies to its subscriptions at once. */
+  limits?: Limits
   /** @deprecated Send `base_amount_cents`. */
   baseAmountCents?: number
 }
@@ -151,6 +166,8 @@ export interface SubscriptionRow {
   provider_ref: string | null
   cancel_at_period_end: boolean | null
   ended_reason: string | null
+  /** JSON `{ key: integer | null }`; NULL when the subscription has no override. */
+  limits_override: string | null
   current_period_start: number
   current_period_end: number
   started_at: number
@@ -176,6 +193,10 @@ export interface SubscriptionDto {
   cancel_at_period_end: boolean
   /** Why it ended: the cancel reason, `upgraded`, `checkout_expired`, … */
   ended_reason: string | null
+  /** The plan's current limits with `limits_override` over them, per key (an override of `null` is unlimited). */
+  limits: Limits
+  /** What was set for this customer alone; `{}` when nothing was. */
+  limits_override: Limits
   current_period_start: number
   current_period_end: number
   started_at: number

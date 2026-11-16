@@ -5,7 +5,7 @@ import type { EmitAudit } from '@baseworks/auth/principal'
 import type {
   MetricDto, MetricRow, PlanDto, PlanRow, ChargeDto,
   SubscriptionDto, SubscriptionRow, SubscriptionStatus, Collection,
-  UsageDto, UsageRow, PeriodRatingDto, RatedLineDto, Aggregation,
+  UsageDto, UsageRow, PeriodRatingDto, RatedLineDto, Aggregation, Limits,
   CloseRow, CloseResultDto,
 } from '@baseworks/billing'
 import { generateShortId } from '@baseworks/core'
@@ -13,8 +13,8 @@ import { generateShortId } from '@baseworks/core'
 /** What a caller sends, as the routes hand it over: snake_case, the old names already renamed. */
 export interface CreateMetricInput { code: string; name: string; aggregation: Aggregation; unit?: string | undefined }
 export interface UpdateMetricInput { name?: string | undefined; aggregation?: Aggregation | undefined; unit?: string | undefined }
-export interface CreatePlanInput { code: string; name: string; currency: string; interval?: 'monthly' | undefined; base_amount_cents?: number | undefined; charges?: ChargeDto[] | undefined }
-export interface UpdatePlanInput { name?: string | undefined; base_amount_cents?: number | undefined; charges?: ChargeDto[] | undefined }
+export interface CreatePlanInput { code: string; name: string; currency: string; interval?: 'monthly' | undefined; base_amount_cents?: number | undefined; charges?: ChargeDto[] | undefined; limits?: Limits | undefined }
+export interface UpdatePlanInput { name?: string | undefined; base_amount_cents?: number | undefined; charges?: ChargeDto[] | undefined; limits?: Limits | undefined }
 export interface RecordUsageInput { subscription_id: string; metric_code: string; quantity: number; transaction_id: string }
 export interface ProviderSubscriptionState {
   provider: string; provider_ref: string; status: 'active' | 'past_due' | 'canceled'; plan_code: string
@@ -90,6 +90,25 @@ function parseCharges(s: string): Charge[] {
     return Array.isArray(a) ? (a.map(snake) as unknown as Charge[]) : []
   } catch { return [] }
 }
+/** What a limits map may hold: free-form keys, non-negative integers or null (unlimited). The routes check the same. */
+export const LIMIT_KEY = /^[a-z][a-z0-9_]{0,31}$/
+export const MAX_LIMIT_KEYS = 32
+export function checkLimits(l: unknown): Limits {
+  const bad = (m: string) => new StoreError(400, 'bad_limits', m)
+  if (!l || typeof l !== 'object' || Array.isArray(l)) throw bad('limits must be an object of key: integer | null')
+  const entries = Object.entries(l as Record<string, unknown>)
+  if (entries.length > MAX_LIMIT_KEYS) throw bad(`limits take at most ${MAX_LIMIT_KEYS} keys`)
+  for (const [k, v] of entries) {
+    if (!LIMIT_KEY.test(k)) throw bad(`limit key '${k}' must match ${LIMIT_KEY.source}`)
+    if (v !== null && !(typeof v === 'number' && Number.isInteger(v) && v >= 0)) throw bad(`limit '${k}' must be a non-negative integer or null`)
+  }
+  return Object.fromEntries(entries) as Limits
+}
+/** Limits as stored (a JSON string, NULL before the feature): whatever is not a valid map reads as none. */
+function parseLimits(s: string | null | undefined): Limits {
+  if (!s) return {}
+  try { return checkLimits(JSON.parse(s)) } catch { return {} }
+}
 const orNull = (s: string): string | null => (s === '' ? null : s)
 
 const toMetric = (r: MetricRow): Metric => ({
@@ -98,7 +117,7 @@ const toMetric = (r: MetricRow): Metric => ({
 })
 const toPlan = (r: PlanRow): Plan => ({
   id: r.id, short_id: r.short_id, code: r.code, name: r.name, currency: r.currency,
-  interval: r.interval, base_amount_cents: r.base_amount_cents, charges: parseCharges(r.charges),
+  interval: r.interval, base_amount_cents: r.base_amount_cents, charges: parseCharges(r.charges), limits: parseLimits(r.limits),
   created_at: r.created_at, updated_at: r.updated_at,
 })
 
@@ -181,18 +200,25 @@ export function createStore(fb: FoldBase) {
   async function createPlan(org_id: string, input: CreatePlanInput, audit: Audit): Promise<Plan> {
     if (await getPlan(org_id, input.code)) throw new StoreError(409, 'code_taken', `Plan code '${input.code}' is taken`)
     const charges = input.charges ?? []
+    const limits = input.limits === undefined ? undefined : checkLimits(input.limits)
     await validateCharges(org_id, charges)
-    const { plans } = scoped(org_id)
+    const { plans, version } = scoped(org_id)
     const id = PlanEvents.newId(); const now = Date.now()
     await plans.emit(id, 0, 'PlanCreated', { code: input.code, name: input.name, currency: input.currency, interval: input.interval ?? 'monthly', base_amount_cents: input.base_amount_cents ?? 0, charges: JSON.stringify(charges), short_id: generateShortId(), at: now }, audit)
+    if (limits && Object.keys(limits).length > 0) await plans.emit(id, await version(id), 'PlanLimitsSet', { limits: JSON.stringify(limits), at: now }, audit)
     return (await getPlan(org_id, id))!
   }
   async function updatePlan(org_id: string, ref: string, patch: UpdatePlanInput, audit: Audit): Promise<Plan> {
     const row = await planRowByRef(org_id, ref); if (!row) throw new StoreError(404, 'not_found')
     const charges = patch.charges ?? parseCharges(row.charges)
+    const limits = patch.limits === undefined ? undefined : checkLimits(patch.limits)
     if (patch.charges) await validateCharges(org_id, patch.charges)
     const { plans, version } = scoped(org_id)
-    await plans.emit(row.id, await version(row.id), 'PlanUpdated', { name: patch.name ?? row.name, base_amount_cents: patch.base_amount_cents ?? row.base_amount_cents, charges: JSON.stringify(charges), at: Date.now() }, audit)
+    if (patch.name !== undefined || patch.base_amount_cents !== undefined || patch.charges !== undefined) {
+      await plans.emit(row.id, await version(row.id), 'PlanUpdated', { name: patch.name ?? row.name, base_amount_cents: patch.base_amount_cents ?? row.base_amount_cents, charges: JSON.stringify(charges), at: Date.now() }, audit)
+    }
+    // Its own event: the limits are replaced whole, and what a plan change did not name stays as it was.
+    if (limits) await plans.emit(row.id, await version(row.id), 'PlanLimitsSet', { limits: JSON.stringify(limits), at: Date.now() }, audit)
     return (await getPlan(org_id, row.id))!
   }
   async function archivePlan(org_id: string, ref: string, audit: Audit): Promise<void> {
@@ -208,12 +234,13 @@ export function createStore(fb: FoldBase) {
   const statusOf = (r: SubscriptionRow): SubscriptionStatus => r.status ?? 'active'
   /** A plan with nothing to charge: no base fee, no metered charge. */
   const isFree = (p: Plan): boolean => p.base_amount_cents === 0 && p.charges.length === 0
-  const toSubscription = (r: SubscriptionRow): Subscription => ({
+  const toSubscription = (r: SubscriptionRow, plan_limits: Limits = {}): Subscription => ({
     id: r.id, short_id: r.short_id, customer_id: r.customer_id, customer_name: orNull(r.customer_name),
     plan_id: r.plan_id, plan_code: r.plan_code, currency: r.currency,
     status: statusOf(r), collection: r.collection ?? 'invoice',
     provider: r.provider || null, provider_ref: r.provider_ref || null,
     cancel_at_period_end: !!r.cancel_at_period_end, ended_reason: r.ended_reason || null,
+    limits: { ...plan_limits, ...parseLimits(r.limits_override) }, limits_override: parseLimits(r.limits_override),
     current_period_start: r.current_period_start, current_period_end: r.current_period_end,
     started_at: r.started_at, created_at: r.created_at, updated_at: r.updated_at,
   })
@@ -227,10 +254,31 @@ export function createStore(fb: FoldBase) {
   }
   async function listSubscriptions(org_id: string, opts: { status?: string; customer_id?: string } = {}): Promise<Subscription[]> {
     const rows = await listSubscriptionRows(org_id, opts)
-    return rows.slice(0, 500).map(toSubscription)
+    const limits = await planLimitsById(org_id)
+    return rows.slice(0, 500).map((r) => toSubscription(r, limits.get(r.plan_id)))
   }
   async function getSubscription(org_id: string, ref: string): Promise<Subscription | null> {
-    const r = await subRowByRef(org_id, ref); return r ? toSubscription(r) : null
+    const r = await subRowByRef(org_id, ref)
+    if (!r) return null
+    const plan = await planRowByRef(org_id, r.plan_id) // no snapshot: the plan's limits as they are now
+    return toSubscription(r, plan ? parseLimits(plan.limits) : {})
+  }
+  /** Every plan's current limits by plan id; a plan that no longer exists has none. */
+  async function planLimitsById(org_id: string): Promise<Map<string, Limits>> {
+    const { q } = scoped(org_id)
+    const res = await q.query<PlanRow>('plans', { limit: 500 })
+    return new Map(res.rows.map((p) => [p.id, parseLimits(p.limits)]))
+  }
+  /** Set (or clear, with `{}`/null) what is different for this customer alone. */
+  async function setSubscriptionLimits(org_id: string, ref: string, limits_override: unknown, audit: Audit): Promise<Subscription> {
+    const row = await subRowByRef(org_id, ref); if (!row) throw new StoreError(404, 'not_found')
+    const checked = limits_override === null ? {} : checkLimits(limits_override)
+    const { subscriptions, version } = scoped(org_id)
+    await subscriptions.emit(row.id, await version(row.id), 'SubscriptionLimitsSet', { limits_override: JSON.stringify(checked), at: Date.now() }, audit).catch((e: unknown) => {
+      if (e instanceof FoldBaseError && e.status === 409) throw new StoreError(409, 'conflict', 'Subscription changed concurrently — retry')
+      throw e
+    })
+    return (await getSubscription(org_id, row.id))!
   }
   /** Create with a pre-resolved customer (via customers-service) + a plan ref. */
   const LIVE: readonly SubscriptionStatus[] = ['incomplete', 'active', 'past_due']
@@ -391,7 +439,7 @@ export function createStore(fb: FoldBase) {
     if (current === 'canceled') {
       // An ended subscription does not come back; a provider that says it is
       // still canceled is only repeating itself.
-      if (state.status === 'canceled') return { subscription: toSubscription(row), changed: [] }
+      if (state.status === 'canceled') return { subscription: (await getSubscription(org_id, row.id))!, changed: [] }
       throw new StoreError(409, 'already_canceled', 'Subscription is canceled; a new one has to be opened')
     }
 
@@ -448,7 +496,7 @@ export function createStore(fb: FoldBase) {
     }
     const plan = await getPlan(org_id, plan_ref)
     if (!plan) throw new StoreError(404, 'plan_not_found', `Plan not found: ${plan_ref}`)
-    if (plan.id === row.plan_id) return toSubscription(row)
+    if (plan.id === row.plan_id) return (await getSubscription(org_id, row.id))!
     const { subscriptions, version } = scoped(org_id)
     await subscriptions.emit(row.id, await version(row.id), 'SubscriptionPlanChanged', {
       plan_id: plan.id, plan_code: plan.code, currency: plan.currency, at: Date.now(),
@@ -552,7 +600,7 @@ export function createStore(fb: FoldBase) {
     listMetrics, getMetric, createMetric, updateMetric, archiveMetric,
     listPlans, getPlan, createPlan, updatePlan, archivePlan,
     listSubscriptions, getSubscription, createSubscription, cancelSubscription, changePlan, reconcileProvider,
-    recordUsage, listUsage, rateSubscriptionPeriod,
+    recordUsage, listUsage, rateSubscriptionPeriod, setSubscriptionLimits,
     closePeriods,
   }
 }

@@ -65,6 +65,10 @@ export const PlanEvents = defineAggregate('plan', {
     charges: z.string(),
     at: z.number().int(),
   }),
+  // The plan's limits (1.1.0): a JSON object { key: integer | null } as a string, '{}' for none. A plan's own
+  // event rather than a field of PlanCreated/PlanUpdated, so an edit of the name or the charges never touches
+  // them and an old event (which has no limits) folds to none.
+  PlanLimitsSet: z.object({ limits: z.string(), at: z.number().int() }),
   PlanArchived: z.object({ reason: z.string().optional() }),
 })
 
@@ -132,6 +136,9 @@ export const SubscriptionEvents = defineAggregate('subscription', {
     currency: z.string().length(3),
     at: z.number().int(),
   }),
+  // A deal with one customer (1.1.0): limits that win over the plan's, per key. Same shape as a plan's
+  // `limits` ('{}' clears it). Absent on every earlier event: no override.
+  SubscriptionLimitsSet: z.object({ limits_override: z.string(), at: z.number().int() }),
   // The customer asked to stop at the end of the period; still active until then.
   SubscriptionCancelAtPeriodEndSet: z.object({
     cancel_at_period_end: z.boolean(),

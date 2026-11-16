@@ -8,10 +8,10 @@ import { BillingClient, createBillingClient } from '../client.js'
 
 const seen: Array<{ method: string; url: string; org: string | null; auth: string | null; body: unknown }> = []
 const METRIC = { id: 'm1', short_id: 'shm', code: 'api_calls', name: 'API', aggregation: 'sum', unit: null, created_at: 1, updated_at: 2 }
-const PLAN = { id: 'p1', short_id: 'shp', code: 'std', name: 'Standard', currency: 'EUR', interval: 'monthly', base_amount_cents: 5000, charges: [{ metric_code: 'api_calls', unit_amount_cents: 2 }], created_at: 1, updated_at: 2 }
+const PLAN = { id: 'p1', short_id: 'shp', code: 'std', name: 'Standard', currency: 'EUR', interval: 'monthly', base_amount_cents: 5000, charges: [{ metric_code: 'api_calls', unit_amount_cents: 2 }], limits: { projects: 3, seats: null }, created_at: 1, updated_at: 2 }
 const SUB = {
   id: 's1', short_id: 'shs', customer_id: 'c1', customer_name: 'Acme', plan_id: 'p1', plan_code: 'std', currency: 'EUR', status: 'active', collection: 'provider',
-  provider: 'stripe', provider_ref: 'sub_1', cancel_at_period_end: false, ended_reason: null, current_period_start: 10, current_period_end: 20, started_at: 10, created_at: 10, updated_at: 11,
+  provider: 'stripe', provider_ref: 'sub_1', cancel_at_period_end: false, ended_reason: null, current_period_start: 10, current_period_end: 20, started_at: 10, limits: { projects: 3, seats: 10 }, limits_override: { seats: 10 }, created_at: 10, updated_at: 11,
 }
 const USAGE = { id: 'u1', subscription_id: 's1', metric_code: 'api_calls', quantity: 3, period: 10, transaction_id: 'tx', created_at: 12 }
 const RATING = { subscription_id: 's1', plan_code: 'std', currency: 'EUR', period: 10, period_start: 10, period_end: 20, base_amount_cents: 5000, lines: [{ metric_code: 'api_calls', aggregation: 'sum', quantity: 3, unit_amount_cents: 2, amount_cents: 6 }], total_cents: 5006 }
@@ -123,6 +123,28 @@ describe('what goes out', () => {
   })
   it('listUsage needs a subscription', async () => {
     await expect(c().listUsage({})).rejects.toThrow(/subscription_id/)
+  })
+})
+
+describe('limits', () => {
+  const c = () => new BillingClient({ base_url: 'http://b.test', fetch: f })
+  it('come back on plans and subscriptions, and are set through the plan and the subscription', async () => {
+    expect((await c().getPlan('p1')).limits).toEqual({ projects: 3, seats: null })
+    const s = await c().getSubscription('s1')
+    expect([s.limits, s.limits_override]).toEqual([{ projects: 3, seats: 10 }, { seats: 10 }])
+    seen.length = 0
+    await c().createPlan({ code: 'x', name: 'X', currency: 'EUR', limits: { a: 1, b: null } })
+    await c().updatePlan('p1', { limits: { a: 2 } })
+    await c().setPlanLimits('p1', {})
+    await c().setSubscriptionLimits('s1', { seats: 5 })
+    await c().setSubscriptionLimits('s1', null)
+    expect(seen.map((x) => [x.method, new URL(x.url).pathname, x.body])).toEqual([
+      ['POST', '/plans', { code: 'x', name: 'X', currency: 'EUR', limits: { a: 1, b: null } }],
+      ['PATCH', '/plans/p1', { limits: { a: 2 } }],
+      ['PATCH', '/plans/p1', { limits: {} }],
+      ['PATCH', '/subscriptions/s1', { limits_override: { seats: 5 } }],
+      ['PATCH', '/subscriptions/s1', { limits_override: null }],
+    ])
   })
 })
 
