@@ -198,10 +198,11 @@ paths:
                 charges:
                   type: array
                   items: { $ref: "#/components/schemas/Charge" }
+                limits: { $ref: "#/components/schemas/Limits" }
       responses:
         "403": { description: "Missing billing.configure / billing.close (a read-only credential, a member), or a service token — the price list and the close are an organization's decision" }
         "201": { description: Created }
-        "400": { description: Malformed body }
+        "400": { description: "Malformed body, or `bad_limits`: nothing is stored" }
         "404": { description: A charge names a metric that does not exist }
         "409": { description: That code already exists in this org }
 
@@ -220,7 +221,11 @@ paths:
       description: |
         Affects what is rated from now on. A live subscription snapshotted the
         plan code and currency when it began, so a change here does not re-price
-        it retroactively.
+        it retroactively. `limits` REPLACES the plan's limits (`{}` clears them) and,
+        unlike the rest of the plan, applies to its subscriptions at once: a
+        subscription's `limits` are read from the plan as it is now. Body: any of
+        `name`, `base_amount_cents`, `charges`, `limits`; a bad `limits` is
+        `400 bad_limits` and nothing is stored.
       responses:
         "403": { description: "Missing billing.configure / billing.close (a read-only credential, a member), or a service token — the price list and the close are an organization's decision" }
         "200": { description: Changed }
@@ -308,6 +313,33 @@ paths:
       responses:
         "200": { description: ok }
         "404": { description: No such subscription in this org }
+    patch:
+      tags: [subscriptions]
+      summary: Set limits for this customer alone
+      description: |
+        Sets `limits_override`, a deal with one customer, which wins over the
+        plan's limits per key (an override of `null` for a key is unlimited). It
+        REPLACES the previous override; `null` or `{}` clears it. Needs
+        `billing.configure` (not `billing.subscribe`): limits are part of the
+        price list. Answers the subscription with the merged `limits`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [limits_override]
+              properties:
+                limits_override:
+                  oneOf:
+                    - { $ref: "#/components/schemas/Limits" }
+                    - { type: "null" }
+      responses:
+        "200": { description: The subscription }
+        "400": { description: "`bad_limits`: nothing is stored" }
+        "403": { description: "Missing billing.configure, or a service token" }
+        "404": { description: No such subscription in this org }
+        "409": { description: Changed concurrently — retry }
 
   /subscriptions/{ref}/cancel:
     parameters:
@@ -544,7 +576,22 @@ components:
         charges:
           type: array
           items: { $ref: "#/components/schemas/Charge" }
+        limits: { $ref: "#/components/schemas/Limits" }
         created_at: { type: integer }
+
+    Limits:
+      type: object
+      description: |
+        Limits as data (1.1.0): free-form keys, a non-negative integer or `null`
+        (unlimited) each. A key that is absent says nothing: the product decides.
+        billing stores and answers; it enforces nothing and names no product.
+        `{}` when there are none.
+      maxProperties: 32
+      propertyNames: { pattern: "^[a-z][a-z0-9_]{0,31}$" }
+      additionalProperties:
+        type: [integer, "null"]
+        minimum: 0
+      example: { projects: 3, seats: null }
 
     Subscription:
       type: object
@@ -574,6 +621,12 @@ components:
         provider_ref: { type: [string, "null"], description: "The provider's own id for it (Stripe `sub_…`), once linked" }
         cancel_at_period_end: { type: boolean, description: Asked to stop at the end of the period; still active until then }
         ended_reason: { type: [string, "null"], description: "Why it ended — the cancel reason, `upgraded`, `checkout_expired`, …" }
+        limits:
+          allOf: [{ $ref: "#/components/schemas/Limits" }]
+          description: The plan's CURRENT limits with `limits_override` over them, per key (no snapshot).
+        limits_override:
+          allOf: [{ $ref: "#/components/schemas/Limits" }]
+          description: What was set for this customer alone; `{}` when nothing was.
         current_period_start: { type: integer }
         current_period_end: { type: integer }
         created_at: { type: integer }

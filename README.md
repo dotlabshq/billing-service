@@ -57,11 +57,12 @@ under `/api`.
 | `PATCH/DELETE` | `/metrics/:ref` | `billing.configure` |
 | `GET` | `/plans`, `/plans/:ref` | `billing.read` |
 | `POST` | `/plans` | `billing.configure` |
-| `PATCH/DELETE` | `/plans/:ref` | `billing.configure` |
+| `PATCH/DELETE` | `/plans/:ref` | `billing.configure` (`limits` included) |
 | `GET` | `/subscriptions` | `billing.read` — list (`?status`, `?customer=<id / short id / external id>`) |
 | `GET` | `/subscriptions/:ref` | `billing.read` |
 | `POST` | `/subscriptions` | `billing.subscribe` — subscribe a customer to a plan (`collection: invoice \| provider`); one live subscription per customer |
 | `POST` | `/subscriptions/:ref/plan` | `billing.subscribe` — move an invoice-collected subscription to another plan |
+| `PATCH` | `/subscriptions/:ref` | `billing.configure` — set `limits_override`, a deal with one customer |
 | `POST` | `/subscriptions/:ref/cancel` | `billing.subscribe` — cancel (a provider-linked one ends at the provider) |
 | `PUT` | `/subscriptions/:ref/provider` | a payment provider's **service token only**, no permission names it; idempotent |
 | `GET` | `/subscriptions/:ref/rating` | `billing.read` — rate the period (`?period`): base + usage, no invoice |
@@ -74,6 +75,18 @@ Every field is **snake_case** (`short_id`, `customer_id`, `plan_id`, `base_amoun
 (`customerId`, `planId`, `baseAmountCents`, `metricCode`, `unitAmountCents`, `subscriptionId`, `transactionId`,
 `providerRef`, `planCode`, `currentPeriodStart`, `currentPeriodEnd`, `cancelAtPeriodEnd`, `endedReason`, `asOf`, `dueAt`)
 is read the way it was meant; answers are snake_case only. The contract is [`openapi.yaml`](./openapi.yaml).
+
+## Limits as data (1.1.0)
+
+A plan may carry `limits`, and a subscription a `limits_override`: `{ key: integer | null }` with free-form keys
+(`^[a-z][a-z0-9_]{0,31}$`, at most 32), a non-negative integer, `null` for unlimited; an absent key says nothing, the
+product decides. **billing only stores and answers: it enforces nothing and names no product.**
+
+- Plan: `limits` on `POST /plans` and `PATCH /plans/:ref` (`billing.configure`); the whole map is replaced, `{}` clears it. Answered on every plan (`{}` when none).
+- Subscription: `PATCH /subscriptions/:ref` `{ "limits_override": {…} | null }` (`billing.configure`, not `billing.subscribe`: limits are part of the price list); replaced whole, `null`/`{}` clears.
+- Every subscription answer carries `limits` = the plan's **current** limits with `limits_override` over them, per key (an override of `null` is unlimited), and `limits_override` itself. There is no snapshot: a plan change applies to its subscriptions at once, and a plan change of the subscription moves the base under its override. A plan that no longer exists contributes none.
+- A bad key, a negative or non-integer value, more than 32 keys, or a non-object is `400 bad_limits` and nothing is stored.
+- Events: two **new** events, `PlanLimitsSet { limits, at }` and `SubscriptionLimitsSet { limits_override, at }` (the map as a JSON string), not fields of the existing ones, so an edit of a plan's name or charges never touches them. Streams written before have none and read as no limits. A plan created with `limits` writes `PlanCreated` then `PlanLimitsSet` (two events; a crash between leaves the plan without limits, and setting them again repairs it). Not rolled back below 1.1.0: older services refuse the unknown event types.
 
 ## The org is resolved, not taken at its word
 
@@ -126,7 +139,7 @@ the same person's session, read-only token and agent get different answers.
 | `billing.read` | viewer | read | reading metrics, plans, subscriptions, usage and ratings |
 | `billing.subscribe` | member | write | subscribing a customer, changing a plan, canceling |
 | `billing.meter` | member | write | recording usage |
-| `billing.configure` | admin | write | the price list: creating, changing and archiving metrics and plans |
+| `billing.configure` | admin | write | the price list: creating, changing and archiving metrics and plans, and their limits (a plan's, a customer's override) |
 | `billing.close` | admin | write | closing periods into invoices |
 
 A read-only credential (a read-only API token, an agent or key with read access) can read and never write.
@@ -178,7 +191,7 @@ invoice-service 0.3.0 (the period close sends it snake_case).
 `@baseworks/billing/mcp` exports `billingTools()` for an MCP server built with `@baseworks/mcp` (`billing_list_metrics`,
 `billing_list_plans`, `billing_get_plan`, `billing_list_subscriptions`, `billing_get_subscription`, `billing_list_usage`,
 `billing_rate_subscription`, `billing_create_subscription`, `billing_change_plan`, `billing_cancel_subscription`,
-`billing_record_usage`, `billing_create_metric`, `billing_create_plan`, `billing_update_plan`, `billing_close_periods`). See
+`billing_record_usage`, `billing_create_metric`, `billing_create_plan`, `billing_update_plan`, `billing_set_plan_limits`, `billing_set_subscription_limits`, `billing_close_periods`). See
 the [client README](./clients/ts/README.md). mcp-service has not composed them yet.
 
 ## Tests
