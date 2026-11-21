@@ -25,7 +25,9 @@ info:
     The marker is what makes it idempotent: re-running produces one invoice per
     subscription-period, and a crash halfway resumes rather than duplicating.
 
-    Money is integer minor units everywhere.
+    Money is integer minor units everywhere. Rating is exact: a usage quantity is read as the decimal its text says, sums
+    and peaks are exact, a charge may be priced per N units (`unit_price`), and only each line total is rounded, half up,
+    to whole cents. The preview (`/rating`) and the close use the same rule.
 
     **Every request names an org.** `X-Org-Id` carries it — an id, a slug or a
     short id — and this service asks org-service whether the caller is a member.
@@ -95,6 +97,9 @@ paths:
     get:
       tags: [metrics]
       summary: List metrics
+      description: Archived metrics are left out unless `include_archived=true`.
+      parameters:
+        - { name: include_archived, in: query, schema: { type: boolean } }
       responses:
         "200":
           description: Metrics
@@ -155,15 +160,24 @@ paths:
     delete:
       tags: [metrics]
       summary: Archive a metric
+      description: |
+        Archived is a state, not a delete: the metric is hidden from lists, refused on new or edited plans
+        (`409 metric_archived`) and cannot be changed, but it stays readable (`archived: true`), its usage history stays and
+        subscriptions on plans that already charge for it are still rated at it. Its code stays taken. Refused with
+        `409 metric_in_use` (and `plans`, the codes) while a live plan still charges for it.
       responses:
         "403": { description: "Missing billing.configure / billing.close (a read-only credential, a member), or a service token — the price list and the close are an organization's decision" }
         "204": { description: Archived }
         "404": { description: No such metric in this org }
+        "409": { description: "metric_in_use (the body names the plans) · already_archived" }
 
   /plans:
     get:
       tags: [plans]
       summary: List plans
+      description: Archived plans are left out unless `include_archived=true`.
+      parameters:
+        - { name: include_archived, in: query, schema: { type: boolean } }
       responses:
         "200":
           description: Plans
@@ -233,10 +247,16 @@ paths:
     delete:
       tags: [plans]
       summary: Archive a plan
+      description: |
+        Archived is a state, not a delete: the plan is hidden from lists, refused for new subscriptions and for moving a
+        subscription onto it (`409 plan_archived`) and cannot be edited, but it stays readable (`archived: true`), and the
+        subscriptions already on it keep it: they are still rated at it, closed into invoices and keep its limits. Its code
+        stays taken.
       responses:
         "403": { description: "Missing billing.configure / billing.close (a read-only credential, a member), or a service token — the price list and the close are an organization's decision" }
         "204": { description: Archived }
         "404": { description: No such plan in this org }
+        "409": { description: already_archived }
 
   /subscriptions:
     get:
@@ -554,14 +574,32 @@ components:
         name: { type: string }
         aggregation: { $ref: "#/components/schemas/Aggregation" }
         unit: { type: [string, "null"] }
+        archived: { type: boolean, description: "Archived: hidden from lists and refused by new plans; still readable" }
         created_at: { type: integer }
+
+    UnitPrice:
+      type: object
+      required: [amount_cents, per_units]
+      description: |
+        An exact price per N units: `{ amount_cents: 100, per_units: 21900 }` is 1.00 per 21 900 units. Both are integers
+        (`amount_cents` ≥ 0, `per_units` ≥ 1). Any decimal price is one of these (0.0952 per unit is 952 per 10 000), so there
+        is no limit on decimal places and nothing is rounded before the line total.
+      properties:
+        amount_cents: { type: integer, minimum: 0 }
+        per_units: { type: integer, minimum: 1 }
 
     Charge:
       type: object
-      required: [metric_code, unit_amount_cents]
+      description: |
+        What a plan charges for one metric. On input give `unit_amount_cents` (whole cents per unit) OR `unit_price`
+        (exact, per N units), never both and never neither (`400 bad_charge`). On output both are always there:
+        `unit_price` is the exact price (`per_units: 1` for a whole-cent charge) and `unit_amount_cents` is the price of one
+        unit rounded half up to a cent, a display figure that rating never uses.
+      required: [metric_code, unit_amount_cents, unit_price]
       properties:
         metric_code: { type: string }
         unit_amount_cents: { type: integer, minimum: 0 }
+        unit_price: { $ref: "#/components/schemas/UnitPrice" }
 
     Plan:
       type: object
@@ -577,6 +615,7 @@ components:
           type: array
           items: { $ref: "#/components/schemas/Charge" }
         limits: { $ref: "#/components/schemas/Limits" }
+        archived: { type: boolean, description: "Archived: hidden from lists, refused for new subscriptions; still readable and rated on the subscriptions it has" }
         created_at: { type: integer }
 
     Limits:
@@ -674,9 +713,11 @@ components:
               metric_code: { type: string }
               aggregation: { $ref: "#/components/schemas/Aggregation" }
               quantity: { type: number }
-              unit_amount_cents: { type: integer }
-              amount_cents: { type: integer }
-        total_cents: { type: integer }
+              unit_amount_cents: { type: integer, description: "Cents per ONE unit rounded half up: a display figure" }
+              unit_price: { $ref: "#/components/schemas/UnitPrice" }
+              unit_price_text: { type: string, description: "The exact price in the currency's major unit: `1.00 USD per 21900 ru_minutes`" }
+              amount_cents: { type: integer, description: "The line total: quantity × unit price computed exactly (decimals, no floats), rounded half up to whole cents, once" }
+        total_cents: { type: integer, description: "base_amount_cents plus the rounded lines" }
 
     CloseResult:
       type: object

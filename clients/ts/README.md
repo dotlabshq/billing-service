@@ -66,6 +66,26 @@ Errors throw `BillingError` (`.status`, `.code`): `409 code_taken`,
 `409 already_canceled`, `409 subscription_canceled` (usage on a canceled sub),
 `403 forbidden` with `permission` (the action org-service says the caller lacks: `billing.read`, `.subscribe`, `.meter`, `.configure`, `.close`).
 
+## Archiving and exact prices (1.2.0)
+
+```ts
+await billing.archivePlan('old')        // = deletePlan: hidden from lists and new subscriptions; its subscriptions keep it and are still rated
+await billing.archiveMetric('cpu')      // = deleteMetric: 409 metric_in_use (BillingError, with the plans in the body) while a live plan charges for it
+await billing.listPlans({ include_archived: true })   // also listMetrics({ include_archived: true }); every plan/metric has `archived`
+
+// 1.00 per 21 900 RU-minutes: an exact price per N units. Give unit_amount_cents OR unit_price, never both.
+await billing.createPlan({ code: 'ru', name: 'RU', currency: 'USD', charges: [
+  { metric_code: 'ru_minutes', unit_price: { amount_cents: 100, per_units: 21_900 } },
+  { metric_code: 'api_calls', unit_amount_cents: 2 },                       // whole cents per unit, as before
+] })
+// rating: { metric_code, quantity: 657000, unit_price: { amount_cents: 100, per_units: 21900 },
+//           unit_price_text: '1.00 USD per 21900 ru_minutes', unit_amount_cents: 0, amount_cents: 3000 }
+```
+
+A line is `quantity × price` computed exactly and rounded half up to whole cents, once; `unit_amount_cents` on a charge is the price of one unit rounded
+for display, never used to rate. The CLI takes `--charge metric:price/per_units` (`ru_minutes:1.00/21900`). New types: `UnitPrice`; `archived` on `Metric` and `Plan`.
+See the service README for the rules.
+
 ## Limits (1.1.0)
 
 Plans carry `limits` and subscriptions `limits` + `limits_override`: `Limits = Record<string, number | null>` (keys
@@ -138,7 +158,7 @@ composeTools(customersTools(), invoiceTools(), billingTools())
 | `billing_list_metrics`, `billing_list_plans`, `billing_get_plan`, `billing_list_subscriptions`, `billing_get_subscription`, `billing_list_usage`, `billing_rate_subscription` | read | `billing.read` |
 | `billing_create_subscription`, `billing_change_plan`, `billing_cancel_subscription` | write | `billing.subscribe` |
 | `billing_record_usage` | write | `billing.meter` |
-| `billing_create_metric`, `billing_create_plan`, `billing_update_plan`, `billing_set_plan_limits`, `billing_set_subscription_limits` | write | `billing.configure` |
+| `billing_create_metric`, `billing_create_plan`, `billing_update_plan`, `billing_archive_metric`, `billing_archive_plan`, `billing_set_plan_limits`, `billing_set_subscription_limits` | write | `billing.configure` |
 | `billing_close_periods` | write | `billing.close` |
 
 Each tool is a thin wrapper over the client, so it can never do what the API would refuse; `permission` is the name the

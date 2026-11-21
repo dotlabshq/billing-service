@@ -52,12 +52,14 @@ under `/api`.
 
 | Method | Path | Needs |
 |---|---|---|
-| `GET` | `/metrics`, `/metrics/:ref` | `billing.read` |
+| `GET` | `/metrics`, `/metrics/:ref` | `billing.read` (`?include_archived=true` on the list) |
 | `POST` | `/metrics` | `billing.configure` — define a meter |
-| `PATCH/DELETE` | `/metrics/:ref` | `billing.configure` |
-| `GET` | `/plans`, `/plans/:ref` | `billing.read` |
+| `PATCH` | `/metrics/:ref` | `billing.configure` |
+| `DELETE` | `/metrics/:ref` | `billing.configure` — **archive** (see below); `409 metric_in_use` while a live plan charges for it |
+| `GET` | `/plans`, `/plans/:ref` | `billing.read` (`?include_archived=true` on the list) |
 | `POST` | `/plans` | `billing.configure` |
-| `PATCH/DELETE` | `/plans/:ref` | `billing.configure` (`limits` included) |
+| `PATCH` | `/plans/:ref` | `billing.configure` (`limits` included) |
+| `DELETE` | `/plans/:ref` | `billing.configure` — **archive** (see below) |
 | `GET` | `/subscriptions` | `billing.read` — list (`?status`, `?customer=<id / short id / external id>`) |
 | `GET` | `/subscriptions/:ref` | `billing.read` |
 | `POST` | `/subscriptions` | `billing.subscribe` — subscribe a customer to a plan (`collection: invoice \| provider`); one live subscription per customer |
@@ -75,6 +77,58 @@ Every field is **snake_case** (`short_id`, `customer_id`, `plan_id`, `base_amoun
 (`customerId`, `planId`, `baseAmountCents`, `metricCode`, `unitAmountCents`, `subscriptionId`, `transactionId`,
 `providerRef`, `planCode`, `currentPeriodStart`, `currentPeriodEnd`, `cancelAtPeriodEnd`, `endedReason`, `asOf`, `dueAt`)
 is read the way it was meant; answers are snake_case only. The contract is [`openapi.yaml`](./openapi.yaml).
+
+## Archiving meters and plans (1.2.0)
+
+`DELETE /metrics/:ref` and `DELETE /plans/:ref` **archive**; nothing is deleted (before 1.2.0 the read-model row was removed, so a
+subscription on an archived plan could no longer be rated). An archived metric or plan:
+
+- is **hidden** from `GET /metrics` and `GET /plans` unless `?include_archived=true`, and answers `archived: true` (`false` otherwise);
+- is **refused** on anything new: a charge on a new or edited plan (`409 metric_archived`), a new subscription or a move onto it
+  (`409 plan_archived`); it cannot be edited (`409 archived`); archiving twice is `409 already_archived`; its code stays taken (`409 code_taken`);
+- stays **readable** by ref, and keeps its history;
+- is **still rated, closed and invoiced** on the subscriptions that already have it, with its limits (the usual preview and close);
+- a metric a **live plan still charges for cannot be archived**: `409 metric_in_use`, the body's `plans` lists the plan codes. Archive or change those plans first (a subscription on an archived plan does not block it).
+
+There is no un-archive. The MCP tools are `billing_archive_metric` and `billing_archive_plan`. Rows archived by an older release are gone from the read model (the old projection deleted them) and stay so until foldbase's `POST /admin/rebuild` is run for billing's `metrics` and `plans` projections in each organization's tenant: registering a projection at boot does not re-fold events. See the CHANGELOG.
+
+## Exact unit prices (1.2.0)
+
+A charge is priced in **one** of two ways, never both:
+
+- `unit_amount_cents` — whole cents per unit, as always;
+- `unit_price: { amount_cents, per_units }` — an **exact price per N units**: `{ amount_cents: 100, per_units: 21900 }` is 1.00 per 21 900 units
+  (RU-minutes). Both integers (`amount_cents` ≥ 0, `per_units` ≥ 1).
+
+*Why this form:* it is exact for any price. A decimal string with at most 12 places cannot hold 1.00 ÷ 21 900 (0.0000456621004566…), so 657 000 units would
+be 29.99999… rather than exactly 30.00; a price per N units holds it as the two integers it is, and any decimal price is one of them
+(0.0952 per unit is `{ 952, 10000 }`), so there is no decimal-places limit either. `unit_amount_cents` keeps working and a charge that only has it
+behaves as before: its stored shape in the log is unchanged, and old plans and events read exactly as before (they answer a `unit_price` of `per_units: 1`).
+
+Charges answer both fields: `unit_price` (exact) and `unit_amount_cents` (the price of ONE unit rounded half up to a cent — a display figure, never used to rate).
+
+**Rating is exact decimal arithmetic** (bigint, no floats): a usage quantity is read as the decimal its text says (0.1 is 0.1), sums and peaks are exact, and
+a line is `quantity × amount_cents ÷ per_units`, **rounded half up to whole cents, once**, on the line (0.5 → 1, 1.5 → 2, 2.5 → 3; amounts are never negative).
+The total is the base fee plus the rounded lines. The preview (`GET /subscriptions/:ref/rating`) and the close are the same function, so they agree to the cent. A
+line beyond 2^53 cents is `422 amount_too_large`, never a silently wrong number.
+
+A rated line answers `unit_price`, `unit_price_text` (`1.00 USD per 21900 ru_minutes`, in the currency's major unit, exact) and `amount_cents`. The **invoice line**
+for a price per N units is one line for the rated total — `quantity: 1`, `unit_price_cents` = the rounded total — whose description carries the exact price:
+`ru_minutes (657000 sum) @ 1.00 USD per 21900 ru_minutes`. A whole-cent charge is invoiced as before (`quantity`, `unit_price_cents`, description `metric (qty agg)`), except where
+invoice-service's own rounding of quantity × price would not land on the cents billing rated (a fractional quantity at a half-cent edge): that line is sent as the rated total too.
+
+## What billing does today about back-dated closes, products and VAT (verified in 1.2.0, not changed)
+
+Stated by `src/__tests__/verify-behavior.test.ts`; none of this was changed in 1.2.0 and each point is open to its own decision.
+
+- **Back-dated closes.** A close walks each due active subscription and closes **one** period per run, then rolls the subscription forward **one month**
+  (`as_of` only moves "now" for the due-date check; it does not loop). A subscription whose period ended 100 days ago needs one run per period (3 runs), each its own
+  invoice. `force` on a period that has not ended invoices it without rolling (repeating it is skipped as `already_closed`); on a period that ended long ago it is the natural close.
+  Usage recorded today lands in the period the subscription is *in* (`current_period_start`), which can be long over, and is billed with that period. The invoice is issued
+  when the close runs: only `due_at` (if given) is sent, never an issue date or the period.
+- **Products.** Subscription invoice lines carry **no** catalog product: `description`, `quantity` and `unit_price_cents` only; a plan or charge has no product field.
+- **VAT.** The plan's price goes to invoice-service **as is** (`50.00` is `unit_price_cents: 5000`): the draft body is `{ customer_id, currency, lines }`, with no tax field, rate or
+  inclusive/exclusive flag, and the invoice's total equals its subtotal with no tax. In effect the price is the whole amount invoiced; whether it is VAT-inclusive is not said anywhere.
 
 ## Limits as data (1.1.0)
 
@@ -191,7 +245,7 @@ invoice-service 0.3.0 (the period close sends it snake_case).
 `@baseworks/billing/mcp` exports `billingTools()` for an MCP server built with `@baseworks/mcp` (`billing_list_metrics`,
 `billing_list_plans`, `billing_get_plan`, `billing_list_subscriptions`, `billing_get_subscription`, `billing_list_usage`,
 `billing_rate_subscription`, `billing_create_subscription`, `billing_change_plan`, `billing_cancel_subscription`,
-`billing_record_usage`, `billing_create_metric`, `billing_create_plan`, `billing_update_plan`, `billing_set_plan_limits`, `billing_set_subscription_limits`, `billing_close_periods`). See
+`billing_record_usage`, `billing_create_metric`, `billing_create_plan`, `billing_update_plan`, `billing_archive_metric`, `billing_archive_plan`, `billing_set_plan_limits`, `billing_set_subscription_limits`, `billing_close_periods`). See
 the [client README](./clients/ts/README.md). mcp-service has not composed them yet.
 
 ## Tests
