@@ -126,6 +126,25 @@ describe('what goes out', () => {
   })
 })
 
+describe('archiving and exact prices', () => {
+  const c = () => new BillingClient({ base_url: 'http://b.test', fetch: f })
+  it('archiveMetric and archivePlan are the delete calls; lists ask for archived ones only when told', async () => {
+    seen.length = 0
+    await c().archiveMetric('cpu'); await c().archivePlan('pro')
+    await c().listMetrics(); await c().listMetrics({ include_archived: true }); await c().listPlans(); await c().listPlans({ include_archived: true })
+    expect(seen.map((x) => `${x.method} ${new URL(x.url).pathname}${new URL(x.url).search}`)).toEqual([
+      'DELETE /metrics/cpu', 'DELETE /plans/pro', 'GET /metrics', 'GET /metrics?include_archived=true', 'GET /plans', 'GET /plans?include_archived=true',
+    ])
+  })
+  it('a charge is sent as given: whole cents or unit_price; camelCase whole cents still renamed', async () => {
+    seen.length = 0
+    await c().createPlan({ code: 'x', name: 'X', currency: 'USD', charges: [{ metric_code: 'a', unit_price: { amount_cents: 100, per_units: 21900 } }, { metric_code: 'b', unit_amount_cents: 2 }, { metricCode: 'c', unitAmountCents: 3 }] })
+    expect(seen[0]!.body).toEqual({ code: 'x', name: 'X', currency: 'USD', charges: [
+      { metric_code: 'a', unit_price: { amount_cents: 100, per_units: 21900 } }, { metric_code: 'b', unit_amount_cents: 2 }, { metric_code: 'c', unit_amount_cents: 3 },
+    ] })
+  })
+})
+
 describe('limits', () => {
   const c = () => new BillingClient({ base_url: 'http://b.test', fetch: f })
   it('come back on plans and subscriptions, and are set through the plan and the subscription', async () => {

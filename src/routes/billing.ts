@@ -11,7 +11,10 @@ import { permit, type OrgAccess } from '../lib/org.js'
 import { StoreError, type Store, type Invoicer } from '../store.js'
 
 const Agg = z.enum(['count', 'sum', 'max'])
-const ChargeSchema = z.object({ metric_code: z.string().min(1), unit_amount_cents: z.number().int().min(0) })
+const UnitPrice = z.object({ amount_cents: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER), per_units: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER) })
+// A price in whole cents per unit, or an exact price per N units: one of the two, never both (the store checks it again).
+const ChargeSchema = z.object({ metric_code: z.string().min(1), unit_amount_cents: z.number().int().min(0).optional(), unit_price: UnitPrice.optional() })
+  .refine((c) => (c.unit_amount_cents === undefined) !== (c.unit_price === undefined), { message: 'Give unit_amount_cents or unit_price, not both and not neither' })
 
 /** Limits as data: free-form keys, non-negative integers, null = unlimited (the store checks the same, and stores nothing otherwise). */
 const Limits = z.record(z.string().regex(/^[a-z][a-z0-9_]{0,31}$/), z.number().int().min(0).nullable())
@@ -132,7 +135,7 @@ export function billingRouter(store: Store, orgBaseUrl: string, customersBaseUrl
   }
 
   // metrics
-  app.get('/metrics', read, async (c) => c.json({ metrics: await store.listMetrics(orgOf(c)) }))
+  app.get('/metrics', read, async (c) => c.json({ metrics: await store.listMetrics(orgOf(c), { include_archived: c.req.query('include_archived') === 'true' }) }))
   app.get('/metrics/:ref', read, async (c) => {
     const metric = await store.getMetric(orgOf(c), c.req.param('ref'))
     return metric ? c.json({ metric }) : c.json({ error: 'not_found', message: 'Metric not found' }, 404)
@@ -142,7 +145,7 @@ export function billingRouter(store: Store, orgBaseUrl: string, customersBaseUrl
   app.delete('/metrics/:ref', configure, async (c) => { await store.archiveMetric(orgOf(c), c.req.param('ref'), auditOf(c, { org_id: orgOf(c) })).catch(fail); return c.body(null, 204) })
 
   // plans
-  app.get('/plans', read, async (c) => c.json({ plans: await store.listPlans(orgOf(c)) }))
+  app.get('/plans', read, async (c) => c.json({ plans: await store.listPlans(orgOf(c), { include_archived: c.req.query('include_archived') === 'true' }) }))
   app.get('/plans/:ref', read, async (c) => {
     const plan = await store.getPlan(orgOf(c), c.req.param('ref'))
     return plan ? c.json({ plan }) : c.json({ error: 'not_found', message: 'Plan not found' }, 404)

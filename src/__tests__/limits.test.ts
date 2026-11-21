@@ -141,14 +141,14 @@ describe('what a subscription answers', () => {
     expect((await app.patch('/api/subscriptions/nope', { limits_override: { a: 1 } })).status).toBe(404)
   })
 
-  it('a canceled subscription still answers its limits; an archived plan leaves only the override', async () => {
+  it('a canceled subscription still answers its limits; an archived plan keeps its limits for the subscriptions it has', async () => {
     await plan('team', { projects: 5 })
     const s = await sub('cus_1', 'team')
     await app.patch(`/api/subscriptions/${s.id}`, { limits_override: { seats: 2 } })
     await app.post(`/api/subscriptions/${s.id}/cancel`, {})
     expect((await json(await app.get(`/api/subscriptions/${s.id}`))).subscription).toMatchObject({ status: 'canceled', limits: { projects: 5, seats: 2 } })
     await app.del('/api/plans/team')
-    expect((await json(await app.get(`/api/subscriptions/${s.id}`))).subscription).toMatchObject({ limits: { seats: 2 }, limits_override: { seats: 2 } })
+    expect((await json(await app.get(`/api/subscriptions/${s.id}`))).subscription).toEqual(expect.objectContaining({ limits: { projects: 5, seats: 2 }, limits_override: { seats: 2 } }))
   })
 })
 

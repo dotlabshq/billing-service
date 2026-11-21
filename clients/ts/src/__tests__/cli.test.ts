@@ -37,6 +37,27 @@ describe('dtab billing metrics', () => {
   })
 })
 
+describe('dtab billing plans: a price per N units', () => {
+  it('create parses --charge "metric:price/per_units" as an exact unit_price', async () => {
+    const cap = mocks.mockPostCapture('/plans', { plan: PLAN })
+    const r = await run(['billing', 'plans', 'create', '--code', 'pro', '--name', 'Pro', '--currency', 'USD', '--charge', 'ru_minutes:1.00/21900', '--charge', 'api_calls:0.02'])
+    expect(r.exitCode).toBe(0)
+    expect((cap.body as Record<string, unknown>).charges).toEqual([
+      { metric_code: 'ru_minutes', unit_price: { amount_cents: 100, per_units: 21900 } },
+      { metric_code: 'api_calls', unit_amount_cents: 2 },
+    ])
+  })
+  it('refuses a per_units that is not a positive integer', async () => {
+    const r = await run(['billing', 'plans', 'create', '--code', 'p', '--name', 'P', '--currency', 'USD', '--charge', 'ru:1.00/0'])
+    expect(r.exitCode).not.toBe(0)
+  })
+  it('get shows a price per N units as such', async () => {
+    mocks.mockGet('/plans/pro', { plan: { ...PLAN, charges: [{ metric_code: 'ru_minutes', unit_amount_cents: 0, unit_price: { amount_cents: 100, per_units: 21900 } }] } })
+    const r = await run(['billing', 'plans', 'get', 'pro'])
+    expect(r.stdout).toContain('1.00 USD / 21900')
+  })
+})
+
 describe('dtab billing plans', () => {
   it('lists with BASE money + charge count', async () => {
     mocks.mockGet('/plans', { plans: [PLAN] })

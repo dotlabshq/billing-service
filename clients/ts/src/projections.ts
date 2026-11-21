@@ -3,8 +3,8 @@ import { MetricEvents, PlanEvents, SubscriptionEvents, UsageEvents, CloseEvents 
 
 /**
  * Read models registered on boot (idempotent). Projection names have NO `read_`
- * prefix (foldbase adds it → tables `read_metrics`, `read_plans`). Archive deletes
- * the row; events remain the audit trail. Tenant = org id.
+ * prefix (foldbase adds it → tables `read_metrics`, `read_plans`). Archive marks
+ * the row `archived` (before 1.2.0 it deleted it); events remain the audit trail. Tenant = org id.
  */
 export const readMetrics = defineProjection('metrics', MetricEvents, (on) => ({
   MetricCreated: on.MetricCreated.upsert((e) => ({
@@ -20,7 +20,8 @@ export const readMetrics = defineProjection('metrics', MetricEvents, (on) => ({
     aggregation: e.aggregation,
     unit: e.unit,
   })),
-  MetricArchived: on.MetricArchived.delete(),
+  // Archived is a state, not a delete (1.2.0): the row stays so history, existing plans and rating keep reading it.
+  MetricArchived: on.MetricArchived.upsert(() => ({ archived: true })),
 }))
 
 export const readPlans = defineProjection('plans', PlanEvents, (on) => ({
@@ -41,7 +42,7 @@ export const readPlans = defineProjection('plans', PlanEvents, (on) => ({
   })),
   // NULL on plans written before limits existed: no limits.
   PlanLimitsSet: on.PlanLimitsSet.upsert((e) => ({ limits: e.limits })),
-  PlanArchived: on.PlanArchived.delete(),
+  PlanArchived: on.PlanArchived.upsert(() => ({ archived: true })),
 }))
 
 export const readSubscriptions = defineProjection('subscriptions', SubscriptionEvents, (on) => ({

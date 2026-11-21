@@ -24,9 +24,13 @@ const REF = z.string().min(1).describe('The subscription\'s id or its short id.'
 const customer_id = z.string().min(1).describe('The customer: its id, short id or your own external id in the customer directory (see customers_list). It must exist.')
 const plan_ref = z.string().min(1).describe('The plan: its id, short id or its code (see billing_list_plans).')
 const Charge = z.object({
-  metric_code: z.string().min(1).describe('The code of a metric that exists (see billing_list_metrics).'),
-  unit_amount_cents: z.number().int().min(0).describe('Price of one aggregated unit in integer cents: 0.02 per call is 2.'),
-})
+  metric_code: z.string().min(1).describe('The code of a metric that exists and is not archived (see billing_list_metrics).'),
+  unit_amount_cents: z.number().int().min(0).optional().describe('Price of ONE aggregated unit in whole cents: 2 is 0.02 per call. Give this OR unit_price, not both.'),
+  unit_price: z.object({
+    amount_cents: z.number().int().min(0).describe('Cents for per_units units: 100 is 1.00.'),
+    per_units: z.number().int().min(1).describe('How many units that amount buys: 21900.'),
+  }).optional().describe('An EXACT price per N units, for a price that is not a whole cent per unit: { amount_cents: 100, per_units: 21900 } is 1.00 per 21 900 units; 0.0952 per unit is { amount_cents: 952, per_units: 10000 }. Nothing is rounded until the line total. Give this OR unit_amount_cents.'),
+}).refine((c) => (c.unit_amount_cents === undefined) !== (c.unit_price === undefined), { message: 'Give unit_amount_cents or unit_price, not both and not neither' })
 const Limits = z.record(z.string().regex(/^[a-z][a-z0-9_]{0,31}$/), z.number().int().min(0).nullable())
   .refine((l) => Object.keys(l).length <= 32, { message: 'At most 32 limits' })
   .describe('Limits as data: { key: number } with free-form keys (lowercase letters, digits, underscore; start with a letter; at most 32 keys). A value is a non-negative integer, or null for unlimited. A key that is absent says nothing: the product decides. billing stores these and enforces nothing.')
@@ -39,11 +43,11 @@ export function billingTools(): McpTool<BillingMcpClients>[] {
       title: 'List billable metrics',
       description:
         'Lists the organization\'s billable metrics: what can be metered and how its readings combine (`aggregation`: count, sum or max). A plan charges per unit of a metric, and usage is recorded against its `code`. ' +
-        'Returns `{ metrics }`, newest first. Read only.',
-      input: z.object({}),
+        'Archived metrics are left out unless `include_archived` is true. Returns `{ metrics }`, newest first. Read only.',
+      input: z.object({ include_archived: z.boolean().optional().describe('Also list archived metrics (each has `archived: true`).') }),
       access: 'read',
       permission: 'billing.read',
-      run: async (ctx: { clients: BillingMcpClients }) => ({ metrics: await ctx.clients.billing.listMetrics() }),
+      run: async (ctx: { clients: BillingMcpClients }, a: { include_archived?: boolean }) => ({ metrics: await ctx.clients.billing.listMetrics(a.include_archived ? { include_archived: true } : {}) }),
     }),
 
     defineTool({
@@ -51,11 +55,11 @@ export function billingTools(): McpTool<BillingMcpClients>[] {
       title: 'List plans',
       description:
         'Lists the organization\'s plans: each has a currency, a recurring base fee (`base_amount_cents`, 0 for usage-only) and `charges`, a per-unit price for each metered metric. Money is integer cents. ' +
-        'A subscription is a customer on one of these. Each plan has `limits` ({ key: integer | null }, null = unlimited, `{}` when none; billing only stores them, the product enforces). Returns `{ plans }`. Read only.',
-      input: z.object({}),
+        'Each charge has `unit_price` (the exact price: `amount_cents` per `per_units` units) and `unit_amount_cents` (cents per one unit, rounded, for display). Archived plans are left out unless `include_archived` is true. A subscription is a customer on one of these. Each plan has `limits` ({ key: integer | null }, null = unlimited, `{}` when none; billing only stores them, the product enforces). Returns `{ plans }`. Read only.',
+      input: z.object({ include_archived: z.boolean().optional().describe('Also list archived plans (each has `archived: true`).') }),
       access: 'read',
       permission: 'billing.read',
-      run: async (ctx: { clients: BillingMcpClients }) => ({ plans: await ctx.clients.billing.listPlans() }),
+      run: async (ctx: { clients: BillingMcpClients }, a: { include_archived?: boolean }) => ({ plans: await ctx.clients.billing.listPlans(a.include_archived ? { include_archived: true } : {}) }),
     }),
 
     defineTool({
@@ -217,7 +221,8 @@ export function billingTools(): McpTool<BillingMcpClients>[] {
       title: 'Create a plan',
       description:
         'Creates a plan and returns it. WRITES to the organization\'s price list; the prices are the seller\'s decision, so confirm them with the user. `code` is unique (`code_taken`). ' +
-        'A plan is a recurring base fee plus a per-unit `charges` entry for each metered metric; every charge must name a metric that exists (`unknown_metric`). Money is integer cents: 29.00 is 2900. ' +
+        'A plan is a recurring base fee plus a `charges` entry for each metered metric; every charge must name a metric that exists and is not archived (`unknown_metric`, `metric_archived`). Money is integer cents: 29.00 is 2900. ' +
+        'A charge is priced either in whole cents per unit (`unit_amount_cents`) or, when that is not a whole cent, by an exact `unit_price` of `amount_cents` per `per_units` units (1.00 per 21 900 units is { amount_cents: 100, per_units: 21900 }). Usage is rated exactly and only the line total is rounded, half up, to a cent. ' +
         'The only interval is monthly. A plan with no base fee and no charges is a free plan.',
       input: z.object({
         code: z.string().min(1).describe('A short unique code, e.g. pro.'),
@@ -238,7 +243,7 @@ export function billingTools(): McpTool<BillingMcpClients>[] {
       title: 'Edit a plan',
       description:
         'Changes a plan\'s name, base fee and/or REPLACES all its charges, and returns it. WRITES to the price list; confirm with the user. Send the full new list of charges, not a delta. ' +
-        'It changes what the next close rates for every subscription on the plan; periods already closed are not touched. Nothing to change is refused.',
+        'It changes what the next close rates for every subscription on the plan; periods already closed are not touched. Charges are priced as in billing_create_plan (`unit_amount_cents` or an exact `unit_price`). An archived plan cannot be edited. Nothing to change is refused.',
       input: z.object({
         ref: plan_ref,
         name: z.string().min(1).optional(),
@@ -252,6 +257,32 @@ export function billingTools(): McpTool<BillingMcpClients>[] {
         if (Object.keys(patch).length === 0) throw Object.assign(new Error('Send name, base_amount_cents and/or charges'), { code: 'nothing_to_update', status: 400 })
         return { plan: await ctx.clients.billing.updatePlan(ref, patch) }
       },
+    }),
+
+    defineTool({
+      name: 'billing_archive_metric',
+      title: 'Archive a billable metric',
+      description:
+        'Archives a metric you no longer sell by: it is hidden from billing_list_metrics (unless include_archived) and refused on any new or edited plan. WRITES to the price list; confirm with the user. ' +
+        'Nothing is deleted: the metric stays readable, its usage history stays, and subscriptions on plans that already charge for it (archived plans) are still rated and invoiced at it. Its code stays taken. ' +
+        'It cannot be undone from here. Refused with `metric_in_use` (the body names the plans) while a live plan still has a charge on it: change or archive those plans first; `already_archived` if it is.',
+      input: z.object({ ref: z.string().min(1).describe('The metric\'s code, id or short id.') }),
+      access: 'write',
+      permission: 'billing.configure',
+      run: async (ctx: { clients: BillingMcpClients }, a: { ref: string }) => { await ctx.clients.billing.archiveMetric(a.ref); return { archived: true, ref: a.ref } },
+    }),
+
+    defineTool({
+      name: 'billing_archive_plan',
+      title: 'Archive a plan',
+      description:
+        'Archives a plan: it is hidden from billing_list_plans (unless include_archived) and refused for new subscriptions and for moving a subscription onto it. WRITES to the price list; confirm with the user. ' +
+        'Nothing is deleted: the plan stays readable, and the subscriptions already on it keep it, are still rated at it, closed into invoices and keep its limits. Its code stays taken and it can no longer be edited. ' +
+        'It cannot be undone from here. `already_archived` if it is. To stop a customer, cancel or move their subscription (billing_cancel_subscription, billing_change_plan).',
+      input: z.object({ ref: plan_ref }),
+      access: 'write',
+      permission: 'billing.configure',
+      run: async (ctx: { clients: BillingMcpClients }, a: { ref: string }) => { await ctx.clients.billing.archivePlan(a.ref); return { archived: true, ref: a.ref } },
     }),
 
     defineTool({

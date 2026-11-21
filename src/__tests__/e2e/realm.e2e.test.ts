@@ -297,6 +297,10 @@ describe('2. a person\'s session: price list, subscribe, meter, rate, close into
     const inv1 = (await inv('GET', '/invoices', { token: P.carol.session, org: 'acme' })).body['invoices'][0]
     expect(inv1).toMatchObject({ customer_id: acme, status: 'finalized', number: 1, total_cents: 5200, due_at: 77, currency: 'EUR' })
     expect(inv1.lines.map((l: any) => [l.description, l.quantity, l.unit_price_cents])).toEqual([['standard base fee', 1, 5000], ['api_calls (100 sum)', 100, 2]])
+    // VAT, verified against the real invoice-service: billing sends no tax, so the invoice has none and the plan's price is the total
+    expect(inv1.total_cents).toBe(inv1.subtotal_cents)
+    expect(inv1.tax_cents ?? 0).toBe(0)
+    expect(inv1.lines.every((l: any) => l.product_id == null)).toBe(true)
     // billing called invoice-service with the person's own session token, twice (draft, finalize)
     expect(toInvoice.map((t) => `${t.method} ${t.path}`)).toEqual(['POST /api/invoices', `POST /api/invoices/${inv1.id}/finalize`])
     for (const t of toInvoice) expect(bearerOf(t)).toBe(P.dan.session)

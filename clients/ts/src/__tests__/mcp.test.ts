@@ -11,6 +11,8 @@ const rec = (name: string, result: unknown) => async (...a: unknown[]) => { call
 const fake = {
   listMetrics: rec('listMetrics', [{ id: 'm1' }]),
   listPlans: rec('listPlans', [{ id: 'p1' }]),
+  archiveMetric: async (ref: string) => { calls.push(['archiveMetric', ref]); if (ref === 'used') throw new BillingError(409, 'metric_in_use', 'Plans still charge for it'); return null },
+  archivePlan: async (ref: string) => { calls.push(['archivePlan', ref]); return null },
   getPlan: async (ref: string) => { calls.push(['getPlan', ref]); if (ref === 'gone') throw new BillingError(404, 'not_found', 'Plan not found'); return { id: 'p2', code: ref } },
   listSubscriptions: rec('listSubscriptions', [{ id: 's1' }]),
   getSubscription: async (ref: string) => { calls.push(['getSubscription', ref]); return { id: ref } },
@@ -52,10 +54,11 @@ describe('the tool set', () => {
       ['billing_create_subscription', 'write', 'billing.subscribe'], ['billing_change_plan', 'write', 'billing.subscribe'], ['billing_cancel_subscription', 'write', 'billing.subscribe'],
       ['billing_record_usage', 'write', 'billing.meter'],
       ['billing_create_metric', 'write', 'billing.configure'], ['billing_create_plan', 'write', 'billing.configure'], ['billing_update_plan', 'write', 'billing.configure'],
+      ['billing_archive_metric', 'write', 'billing.configure'], ['billing_archive_plan', 'write', 'billing.configure'],
       ['billing_set_plan_limits', 'write', 'billing.configure'], ['billing_set_subscription_limits', 'write', 'billing.configure'],
       ['billing_close_periods', 'write', 'billing.close'],
     ])
-    expect(composeTools(tools)).toHaveLength(17)
+    expect(composeTools(tools)).toHaveLength(19)
     expect(() => composeTools(tools, billingTools())).toThrow(/duplicate/)
   })
   it('permission names are the ones billing-service registers, with the access it registers for them', async () => {
@@ -79,6 +82,13 @@ describe('the tool set', () => {
     expect(d['billing_list_plans']).toMatch(/limits/)
     expect(d['billing_list_subscriptions']).toMatch(/limits_override/)
     expect(d['billing_get_subscription']).toMatch(/limits_override/)
+    expect(d['billing_archive_metric']).toMatch(/metric_in_use/)
+    expect(d['billing_archive_metric']).toMatch(/history/)
+    expect(d['billing_archive_plan']).toMatch(/still rated/)
+    expect(d['billing_archive_plan']).toMatch(/cannot be undone/)
+    expect(d['billing_create_plan']).toMatch(/unit_price/)
+    expect(d['billing_create_plan']).toMatch(/21 900/)
+    expect(d['billing_update_plan']).toMatch(/unit_price/)
     expect(d['billing_set_plan_limits']).toMatch(/REPLACES/)
     expect(d['billing_set_plan_limits']).toMatch(/enforces nothing/)
     expect(d['billing_set_subscription_limits']).toMatch(/wins over/)
@@ -87,9 +97,9 @@ describe('the tool set', () => {
 })
 
 describe('through a real MCP client', () => {
-  it('lists the seventeen tools; reads are hinted read-only, writes are not', async () => {
+  it('lists the nineteen tools; reads are hinted read-only, writes are not', async () => {
     const t = (await (await session()).listTools()).tools
-    expect(t).toHaveLength(17)
+    expect(t).toHaveLength(19)
     expect(t.find((x) => x.name === 'billing_get_plan')!.annotations).toMatchObject({ readOnlyHint: true })
     for (const n of ['billing_create_subscription', 'billing_record_usage', 'billing_close_periods']) expect(t.find((x) => x.name === n)!.annotations, n).toMatchObject({ readOnlyHint: false })
     expect((t.find((x) => x.name === 'billing_create_subscription')!.inputSchema as { required?: string[] }).required).toEqual(['customer_id', 'plan_id'])
@@ -104,7 +114,7 @@ describe('through a real MCP client', () => {
     await c.callTool({ name: 'billing_rate_subscription', arguments: { ref: 's1' } })
     await c.callTool({ name: 'billing_rate_subscription', arguments: { ref: 's1', period: 9 } })
     expect(calls).toEqual([
-      ['listMetrics'], ['listPlans'],
+      ['listMetrics', {}], ['listPlans', {}],
       ['listSubscriptions', { status: 'active', customer: 'acme' }],
       ['listUsage', { subscription_id: 's1', period: 5 }],
       ['rateSubscription', 's1', {}], ['rateSubscription', 's1', { period: 9 }],
@@ -188,6 +198,45 @@ describe('through a real MCP client', () => {
       ['billing_set_plan_limits', { ref: 'pro', limits: many }], ['billing_set_plan_limits', { ref: 'pro' }], ['billing_set_subscription_limits', { ref: 's1', limits_override: { 'a b': 1 } }],
       ['billing_set_subscription_limits', { ref: 's1' }],
     ] as const) expect(await refused(c, name, bad), `${name} ${JSON.stringify(bad).slice(0, 50)}`).toBeTruthy()
+    expect(calls).toEqual([])
+  })
+
+  it('archive: a metric and a plan; the service\'s refusal comes through with its code', async () => {
+    const c = await session()
+    expect(out(await c.callTool({ name: 'billing_archive_plan', arguments: { ref: 'pro' } }))).toEqual({ archived: true, ref: 'pro' })
+    expect(out(await c.callTool({ name: 'billing_archive_metric', arguments: { ref: 'cpu' } }))).toEqual({ archived: true, ref: 'cpu' })
+    expect(calls).toEqual([['archivePlan', 'pro'], ['archiveMetric', 'cpu']])
+    const r = await c.callTool({ name: 'billing_archive_metric', arguments: { ref: 'used' } })
+    expect(r.isError).toBe(true)
+    expect(out(r)).toMatchObject({ error: 'metric_in_use', status: 409 })
+    calls.length = 0
+    expect(await refused(c, 'billing_archive_plan', {})).toBeTruthy(); expect(await refused(c, 'billing_archive_metric', { ref: '' })).toBeTruthy()
+    expect(calls).toEqual([])
+  })
+
+  it('lists can include what is archived', async () => {
+    const c = await session()
+    await c.callTool({ name: 'billing_list_metrics', arguments: {} }); await c.callTool({ name: 'billing_list_metrics', arguments: { include_archived: true } })
+    await c.callTool({ name: 'billing_list_plans', arguments: {} }); await c.callTool({ name: 'billing_list_plans', arguments: { include_archived: true } })
+    expect(calls).toEqual([['listMetrics', {}], ['listMetrics', { include_archived: true }], ['listPlans', {}], ['listPlans', { include_archived: true }]])
+  })
+
+  it('charges: whole cents or an exact price per N units, never both and never neither; refused before the API', async () => {
+    const c = await session()
+    const base = { code: 'p', name: 'P', currency: 'USD' }
+    const ru = { metric_code: 'ru_minutes', unit_price: { amount_cents: 100, per_units: 21900 } }
+    const whole = { metric_code: 'api_calls', unit_amount_cents: 2 }
+    await c.callTool({ name: 'billing_create_plan', arguments: { ...base, charges: [ru, whole] } })
+    await c.callTool({ name: 'billing_update_plan', arguments: { ref: 'p', charges: [ru] } })
+    expect(calls).toEqual([['createPlan', { ...base, charges: [ru, whole] }], ['updatePlan', 'p', { charges: [ru] }]])
+    calls.length = 0
+    for (const bad of [
+      { metric_code: 'x', unit_amount_cents: 1, unit_price: { amount_cents: 1, per_units: 2 } }, { metric_code: 'x' },
+      { metric_code: 'x', unit_price: { amount_cents: 1, per_units: 0 } }, { metric_code: 'x', unit_price: { amount_cents: 1.5, per_units: 2 } }, { metric_code: 'x', unit_price: { amount_cents: 1 } },
+    ]) {
+      expect(await refused(c, 'billing_create_plan', { ...base, charges: [bad] }), JSON.stringify(bad)).toBeTruthy()
+      expect(await refused(c, 'billing_update_plan', { ref: 'p', charges: [bad] }), JSON.stringify(bad)).toBeTruthy()
+    }
     expect(calls).toEqual([])
   })
 

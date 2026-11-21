@@ -32,16 +32,22 @@ function toCents(amount: string, flag: string): number {
   return cents
 }
 /** `"<metric_code>:<unitPrice>"` → a charge. */
-function parseCharge(spec: string): { metric_code: string; unit_amount_cents: number } {
+function parseCharge(spec: string): { metric_code: string; unit_amount_cents?: number; unit_price?: { amount_cents: number; per_units: number } } {
   const i = spec.lastIndexOf(':')
-  if (i < 0) fatal(`--charge expects "metric_code:unitPrice", got '${spec}'`)
+  if (i < 0) fatal(`--charge expects "metric_code:unitPrice" or "metric_code:price/per_units", got '${spec}'`)
   const metric_code = spec.slice(0, i).trim()
   if (!metric_code) fatal(`--charge metric code is empty in '${spec}'`)
-  return { metric_code, unit_amount_cents: toCents(spec.slice(i + 1).trim(), '--charge unitPrice') }
+  const price = spec.slice(i + 1).trim()
+  const slash = price.indexOf('/')
+  if (slash < 0) return { metric_code, unit_amount_cents: toCents(price, '--charge unitPrice') }
+  // "1.00/21900": an exact price per N units, for a price that is not a whole cent per unit
+  const per = Number(price.slice(slash + 1).trim())
+  if (!Number.isInteger(per) || per < 1) fatal(`--charge per_units must be a positive integer in '${spec}'`)
+  return { metric_code, unit_price: { amount_cents: toCents(price.slice(0, slash).trim(), '--charge price'), per_units: per } }
 }
 
 type MetricRow = { id: string; short_id: string; code: string; name: string; aggregation: string; unit: string | null }
-type PlanRow = { id: string; short_id: string; code: string; name: string; currency: string; base_amount_cents: number; charges: Array<{ metric_code: string; unit_amount_cents: number }> }
+type PlanRow = { id: string; short_id: string; code: string; name: string; currency: string; base_amount_cents: number; charges: Array<{ metric_code: string; unit_amount_cents: number; unit_price?: { amount_cents: number; per_units: number } }> }
 
 // ── metrics ─────────────────────────────────────────────────────────────────
 function metricsCommand(http: ApiClient, cli: string): Command {
@@ -116,7 +122,7 @@ function plansCommand(http: ApiClient, cli: string): Command {
     .requiredOption('--name <name>', 'Display name')
     .requiredOption('--currency <cur>', 'ISO-4217 currency')
     .option('--base <amount>', 'Recurring base fee, e.g. 29.00', '0')
-    .option('--charge <spec...>', 'Usage charge "metric_code:unitPrice" (repeatable)')
+    .option('--charge <spec...>', 'Usage charge "metric_code:unitPrice" or "metric_code:price/per_units", e.g. ru_minutes:1.00/21900 (repeatable)')
     .action(async (o: { code: string; name: string; currency: string; base: string; charge?: string[] }) => {
       const body = { code: o.code, name: o.name, currency: o.currency, base_amount_cents: toCents(o.base, '--base'), charges: (o.charge ?? []).map(parseCharge) }
       const res = await http.post<{ plan: PlanRow }>('/plans', body).catch(die)
@@ -130,7 +136,7 @@ function plansCommand(http: ApiClient, cli: string): Command {
         kv([['id', p.short_id], ['code', p.code], ['name', p.name], ['base', fmtMoney(p.base_amount_cents, p.currency)], ['full_id', p.id]])
         if (p.charges.length) {
           console.log(`  ${clr.dim}── charges ──${clr.reset}`)
-          table(p.charges, [{ key: 'metric_code', label: 'METRIC' }, { key: 'unit_amount_cents', label: 'UNIT PRICE', fmt: (v) => fmtMoney(v as number, p.currency) }] as ColDef<PlanRow['charges'][number]>[])
+          table(p.charges, [{ key: 'metric_code', label: 'METRIC' }, { key: 'unit_amount_cents', label: 'UNIT PRICE', fmt: (v, r) => { const c = r as PlanRow['charges'][number]; return c.unit_price && c.unit_price.per_units > 1 ? `${fmtMoney(c.unit_price.amount_cents, p.currency)} / ${c.unit_price.per_units}` : fmtMoney(v as number, p.currency) } }] as ColDef<PlanRow['charges'][number]>[])
         }
       }, 'code')
     }))

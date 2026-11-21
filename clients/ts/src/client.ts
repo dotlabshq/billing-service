@@ -12,7 +12,7 @@ import type {
 export type {
   Metric, MetricDto, MetricDeprecated,
   Plan, PlanDto, PlanDeprecated,
-  Charge, ChargeDto, ChargeDeprecated, ChargeInput,
+  Charge, ChargeDto, ChargeDeprecated, ChargeInput, UnitPrice,
   Subscription, SubscriptionDto, SubscriptionDeprecated,
   Usage, UsageDto, UsageDeprecated,
   RatedLine, RatedLineDto, RatedLineDeprecated,
@@ -112,8 +112,10 @@ export class BillingClient {
   }
 
   // ── metrics ─────────────────────────────────────────────────────────────────
-  async listMetrics(): Promise<Metric[]> {
-    return (await this.api<{ metrics: Metric[] }>('GET', '/metrics')).metrics.map(oldNamesOnMetric)
+  /** Archived metrics are left out unless `include_archived`. */
+  async listMetrics(opts: { include_archived?: boolean } = {}): Promise<Metric[]> {
+    const q = opts.include_archived ? '?include_archived=true' : ''
+    return (await this.api<{ metrics: Metric[] }>('GET', `/metrics${q}`)).metrics.map(oldNamesOnMetric)
   }
   async getMetric(ref: string): Promise<Metric> {
     return oldNamesOnMetric((await this.api<{ metric: Metric }>('GET', `/metrics/${ref}`)).metric)
@@ -124,13 +126,22 @@ export class BillingClient {
   async updateMetric(ref: string, input: UpdateMetricInput): Promise<Metric> {
     return oldNamesOnMetric((await this.api<{ metric: Metric }>('PATCH', `/metrics/${ref}`, input)).metric)
   }
+  /**
+   * Archive a metric (the same call as `deleteMetric`: the service archives). It is hidden from lists and new plans, and its
+   * history stays. `409 metric_in_use` (with `plans`) while a live plan still charges for it.
+   */
+  async archiveMetric(ref: string): Promise<void> {
+    await this.deleteMetric(ref)
+  }
   async deleteMetric(ref: string): Promise<void> {
     await this.api('DELETE', `/metrics/${ref}`)
   }
 
   // ── plans ───────────────────────────────────────────────────────────────────
-  async listPlans(): Promise<Plan[]> {
-    return (await this.api<{ plans: Plan[] }>('GET', '/plans')).plans.map(oldNamesOnPlan)
+  /** Archived plans are left out unless `include_archived`. */
+  async listPlans(opts: { include_archived?: boolean } = {}): Promise<Plan[]> {
+    const q = opts.include_archived ? '?include_archived=true' : ''
+    return (await this.api<{ plans: Plan[] }>('GET', `/plans${q}`)).plans.map(oldNamesOnPlan)
   }
   async getPlan(ref: string): Promise<Plan> {
     return oldNamesOnPlan((await this.api<{ plan: Plan }>('GET', `/plans/${ref}`)).plan)
@@ -144,6 +155,10 @@ export class BillingClient {
   /** REPLACES the plan's limits (`{}` clears them). Needs `billing.configure`. Applies to its subscriptions at once. */
   async setPlanLimits(ref: string, limits: Limits): Promise<Plan> {
     return this.updatePlan(ref, { limits })
+  }
+  /** Archive a plan (the same call as `deletePlan`): hidden from lists and new subscriptions; the ones it has stay and are still rated. */
+  async archivePlan(ref: string): Promise<void> {
+    await this.deletePlan(ref)
   }
   async deletePlan(ref: string): Promise<void> {
     await this.api('DELETE', `/plans/${ref}`)

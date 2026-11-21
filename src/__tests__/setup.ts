@@ -61,6 +61,9 @@ const BY_ROLE: Record<string, string[]> = { viewer: READ, member: MEMBER, admin:
 /** Every invoice this service raised while a test ran (the body invoice-service received). */
 export const invoicesRaised: { customer_id: string; currency: string; lines: unknown[] }[] = []
 
+/** The body of every finalize call while a test ran. */
+export const finalizesSent: Record<string, unknown>[] = []
+
 export interface FakeOrgOptions {
   /** false: the app's manifest is not registered, so nobody is allowed anything. */
   registered?: boolean
@@ -93,6 +96,7 @@ export function fakeOrgService(
   o: FakeOrgOptions = {},
 ) {
   invoicesRaised.length = 0
+  finalizesSent.length = 0
   const realFetch = globalThis.fetch
   const answer = (body: unknown, status = 200) =>
     new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
@@ -105,6 +109,7 @@ export function fakeOrgService(
       // Raising an invoice is two calls: draft it, then finalize it. Only the
       // draft is a new invoice; counting both would make one close look like two.
       if (/\/invoices\/[^/]+\/finalize$/.test(url)) {
+        finalizesSent.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>)
         const n = invoicesRaised.length
         return answer({ invoice: { id: `inv_${n}`, short_id: `sh${n}`, number: n, status: 'finalized' } })
       }

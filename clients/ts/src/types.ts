@@ -10,6 +10,8 @@ export interface MetricRow {
   name: string
   aggregation: Aggregation
   unit: string
+  /** NULL until archived: an archived metric keeps its row (history, existing plans and subscriptions). */
+  archived: boolean | null
   created_at: number
   updated_at: number
 }
@@ -25,6 +27,8 @@ export interface PlanRow {
   charges: string // JSON
   /** JSON `{ key: integer | null }`; NULL on plans written before limits existed. */
   limits: string | null
+  /** NULL until archived: an archived plan keeps its row and is still rated on the subscriptions it has. */
+  archived: boolean | null
   created_at: number
   updated_at: number
 }
@@ -44,6 +48,8 @@ export interface MetricDto {
   name: string
   aggregation: Aggregation
   unit: string | null
+  /** Archived: hidden from lists (unless asked) and refused by new plans; still readable. */
+  archived: boolean
   created_at: number
   updated_at: number
 }
@@ -60,7 +66,23 @@ export type Metric = MetricDto & MetricDeprecated
 /** Standard per-unit charge on a metric (integer cents per aggregated unit). */
 export interface ChargeDto {
   metric_code: string
+  /**
+   * Whole cents per unit. For a charge priced with `unit_price` it is the price per ONE unit rounded half up to a cent,
+   * a display figure: rating uses `unit_price`, exactly.
+   */
   unit_amount_cents: number
+  /** The exact price: `amount_cents` per `per_units` units. `{ amount_cents: unit_amount_cents, per_units: 1 }` for a charge priced in whole cents. */
+  unit_price: UnitPrice
+}
+
+/**
+ * A price per N units, exact: `{ amount_cents: 100, per_units: 21900 }` is 1.00 per 21 900 units. Both are integers
+ * (`amount_cents` ≥ 0, `per_units` ≥ 1). Any decimal price is one of these (0.0952 per unit is 952 per 10 000), so there
+ * is no limit on decimal places and nothing is rounded until the line total.
+ */
+export interface UnitPrice {
+  amount_cents: number
+  per_units: number
 }
 export interface ChargeDeprecated {
   /** @deprecated Read `metric_code`. */
@@ -73,7 +95,10 @@ export type Charge = ChargeDto & ChargeDeprecated
 /** A charge as supplied by the caller. */
 export interface ChargeInput {
   metric_code?: string
+  /** Whole cents per unit. Give this OR `unit_price`, not both. */
   unit_amount_cents?: number
+  /** An exact price per N units (see `UnitPrice`). Give this OR `unit_amount_cents`, not both. */
+  unit_price?: UnitPrice
   /** @deprecated Send `metric_code`. */
   metricCode?: string
   /** @deprecated Send `unit_amount_cents`. */
@@ -98,6 +123,8 @@ export interface PlanDto {
   charges: ChargeDto[]
   /** The plan's limits; `{}` when it has none. */
   limits: Limits
+  /** Archived: hidden from lists (unless asked) and refused by new subscriptions; still readable and rated on the ones it has. */
+  archived: boolean
   created_at: number
   updated_at: number
 }
@@ -338,7 +365,13 @@ export interface RatedLineDto {
   metric_code: string
   aggregation: Aggregation
   quantity: number
+  /** Cents per ONE unit rounded half up to a cent: a display figure. The exact price is `unit_price`. */
   unit_amount_cents: number
+  /** The exact price the line was rated at. */
+  unit_price: UnitPrice
+  /** The exact price as text, in the currency's major unit: `1.00 USD per 21900 ru_minutes`, `0.02 EUR per api_calls`. */
+  unit_price_text: string
+  /** The line total in whole cents: quantity × unit price computed exactly and rounded half up, once. */
   amount_cents: number
 }
 export interface RatedLineDeprecated {

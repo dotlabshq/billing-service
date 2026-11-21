@@ -56,7 +56,9 @@ describe('every event type folds the same in either spelling', () => {
     const { metric } = await json(await app.get(`/metrics/${a}`))
     expect(metric).toMatchObject({ id: a, short_id: 'sh0001', created_at: 5 })
     await append(a, 2, 'MetricArchived', {}, 'metric')
-    expect((await app.get(`/metrics/${a}`)).status).toBe(404)
+    // archived is a state, not a delete (1.2.0): readable, out of the list
+    expect((await json(await app.get(`/metrics/${a}`))).metric).toMatchObject({ archived: true })
+    expect((await json(await app.get('/metrics'))).metrics.map((m: any) => m.id)).not.toContain(a)
   })
 
   it('PlanCreated, PlanUpdated: base_amount_cents, short_id, and the charges inside', async () => {
@@ -76,7 +78,8 @@ describe('every event type folds the same in either spelling', () => {
     expect(Object.keys(last.payload).sort()).toEqual(['at', 'base_amount_cents', 'charges', 'name'])
     expect(JSON.parse(last.payload['charges'])).toEqual(JSON.parse(NEW_CHARGES))
     await append(a, 2, 'PlanArchived', {}, 'plan')
-    expect((await app.get(`/plans/${a}`)).status).toBe(404)
+    expect((await json(await app.get(`/plans/${a}`))).plan).toMatchObject({ archived: true })
+    expect((await json(await app.get('/plans'))).plans.map((p: any) => p.id)).not.toContain(a)
   })
 
   const OLD_SUB = (o: Record<string, unknown> = {}) => ({ customerId: 'cus_1', customerName: 'Acme GmbH', planId: 'plan-x', planCode: 'std', currency: 'EUR', currentPeriodStart: 100, currentPeriodEnd: 200, startedAt: 100, shortId: 'sh0001', status: 'active', collection: 'invoice', at: 100, ...o })
