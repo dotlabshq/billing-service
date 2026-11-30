@@ -2,6 +2,11 @@
 
 billing-service and `@baseworks/billing` are versioned together (one number, both packages).
 
+## 1.2.1
+
+- `@baseworks/billing` takes `@baseworks/mcp` 0.3.0: every `billing_*` MCP tool refuses an unknown argument, top-level and nested,
+  with a "did you mean" message, where it used to drop it. No API or tool change otherwise; the service code is unchanged.
+
 ## 1.2.0 — 2026-11-21
 
 From tallyroll's first real use (request `2026-11-21-tallyroll-first-use-findings`, items 2, 3 and part of 5). Additive; releases from here cannot be
