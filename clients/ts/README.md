@@ -77,10 +77,19 @@ await billing.createPlan({
 const s = await billing.createSubscription({ customer_id: 'acct-42', plan_id: 'hobby', billing_anchor_day: 1 })  // or start_date: '2026-10-15'
 s.warning                                                        // set when the first advance fee was not invoiced
 await billing.cancelSubscription(s.id, 'moving', { at_period_end: true })
+await billing.resumeSubscription(s.id)                           // before the period ends
+const due = await billing.listRefunds({ status: 'due' })         // billing.refund.read
+await billing.settleRefund(due[0]!.id, 'bank ref 42')            // billing moves no money
 ```
+
+Anchors and dates are UTC. Cancelling at once is a member's only in the withdrawal window (14 days from the start by
+default, once per customer per year), where no fee is charged and an advance fee becomes a refund due; later it is
+`403 forbidden` without `billing.subscription.manage`. Cancel-at-period-end changes are limited (`429 too_many_changes`).
 
 An immediate `cancelSubscription` invoices the current period up to today (`invoice_failed`: nothing was canceled). New plan
 codes match `^[a-z0-9][a-z0-9_-]{1,39}$` and are not shaped like a short id (`bad_code`).
+
+CLI also: `billing subscriptions resume <ref>`, `billing refunds ls [--status due]`, `billing refunds settle <id> --note <n>`.
 
 CLI: `billing plans create … --included 5.00 --bill-base advance --product <id> --flat-charge ipv4:3.00 --charge-product
 compute=<id>`, `billing subscriptions create … --anchor-day 1 | --start-date 2026-10-15`, `billing subscriptions cancel <ref>

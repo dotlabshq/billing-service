@@ -1,15 +1,16 @@
 import { createHash } from 'node:crypto'
 import { type FoldBase, FoldBaseError } from '@baseworks/foldbase'
-import { MetricEvents, PlanEvents, SubscriptionEvents, UsageEvents, CloseEvents, FeeEvents, AttachmentEvents } from '@baseworks/billing/events'
+import { MetricEvents, PlanEvents, SubscriptionEvents, UsageEvents, CloseEvents, FeeEvents, AttachmentEvents, RefundEvents } from '@baseworks/billing/events'
 import type { EmitAudit } from '@baseworks/auth/principal'
 import type {
   MetricDto, MetricRow, PlanDto, PlanRow, ChargeDto,
   SubscriptionDto, SubscriptionRow, SubscriptionStatus, Collection,
   UsageDto, UsageRow, PeriodRatingDto, RatedLineDto, Aggregation, Limits,
-  CloseRow, CloseResultDto, UnitPrice, AttachmentRow, FeeRow, SubscriptionInvoice, BillBase, CoveredUsage,
+  CloseRow, CloseResultDto, UnitPrice, AttachmentRow, FeeRow, SubscriptionInvoice, BillBase, CoveredUsage, Refund, RefundRow, RefundStatus,
 } from '@baseworks/billing'
 import * as dec from './lib/decimal.js'
 import * as per from './lib/period.js'
+import { DEFAULT_POLICY, type CancelPolicy } from './lib/policy.js'
 import { generateShortId } from '@baseworks/core'
 
 export { addMonth } from './lib/period.js'
@@ -23,10 +24,12 @@ export interface CreatePlanInput { code: string; name: string; currency: string;
 export interface UpdatePlanInput { name?: string | undefined; base_amount_cents?: number | undefined; charges?: ChargeIn[] | undefined; limits?: Limits | undefined; included_usage_cents?: number | undefined; bill_base?: BillBase | undefined; product_id?: string | null | undefined }
 export interface CreateSubscriptionData {
   customer_id: string; customer_name: string; plan_ref: string; collection?: Collection | undefined
-  /** An anchor day, or a start date (`YYYY-MM-DD`); with either, `time_zone` is the organization's. */
-  billing_anchor_day?: number | undefined; start_date?: string | undefined; time_zone?: string | undefined
+  /** An anchor day, or a start date (`YYYY-MM-DD`, UTC). */
+  billing_anchor_day?: number | undefined; start_date?: string | undefined
 }
 export interface CancelInput { reason: string; at_period_end?: boolean | undefined }
+/** Whether the caller may `billing.subscription.manage`: not held to the withdrawal window or the toggle limit. */
+export interface Caller { admin: boolean }
 export interface RecordUsageInput { subscription_id: string; metric_code: string; quantity: number; transaction_id: string }
 export interface ProviderSubscriptionState {
   provider: string; provider_ref: string; status: 'active' | 'past_due' | 'canceled'; plan_code: string
@@ -216,7 +219,7 @@ export function splitIncluded(included: number, amounts: number[]): number[] {
 
 export type Store = ReturnType<typeof createStore>
 
-export function createStore(fb: FoldBase) {
+export function createStore(fb: FoldBase, policy: CancelPolicy = DEFAULT_POLICY) {
   const scoped = (org_id: string) => {
     const t = fb.withTenant(org_id)
     return {
@@ -227,6 +230,7 @@ export function createStore(fb: FoldBase) {
       usage: t.catalog(UsageEvents),
       closes: t.catalog(CloseEvents),
       fees: t.catalog(FeeEvents),
+      refunds: t.catalog(RefundEvents),
       attachments: t.catalog(AttachmentEvents),
       version: (streamId: string) => t.streamVersion(streamId).then((v) => v.version),
     }
@@ -378,7 +382,7 @@ export function createStore(fb: FoldBase) {
     provider: r.provider || null, provider_ref: r.provider_ref || null,
     cancel_at_period_end: !!r.cancel_at_period_end, ended_reason: r.ended_reason || null,
     limits: { ...plan_limits, ...parseLimits(r.limits_override) }, limits_override: parseLimits(r.limits_override),
-    billing_anchor_day: r.billing_anchor_day ?? null, time_zone: r.time_zone || null,
+    billing_anchor_day: r.billing_anchor_day ?? null,
     current_period_start: r.current_period_start, current_period_end: r.current_period_end,
     started_at: r.started_at, created_at: r.created_at, updated_at: r.updated_at,
   })
@@ -434,9 +438,7 @@ export function createStore(fb: FoldBase) {
 
   // ── periods ───────────────────────────────────────────────────────────────
   const collectionOf = (r: SubscriptionRow): Collection => r.collection ?? 'invoice'
-  const anchorOf = (r: SubscriptionRow): per.Anchor | null =>
-    r.billing_anchor_day && r.time_zone ? { day: r.billing_anchor_day, time_zone: r.time_zone } : null
-  const zoneOf = (r: SubscriptionRow): string => anchorOf(r)?.time_zone ?? 'UTC'
+  const anchorOf = (r: SubscriptionRow): number | null => r.billing_anchor_day || null
   /** The end of the period that starts at `start`, on this subscription's own cycle. */
   const periodEndFrom = (r: SubscriptionRow, start: number): number => {
     const a = anchorOf(r)
@@ -449,10 +451,9 @@ export function createStore(fb: FoldBase) {
    */
   function shortPeriod(r: SubscriptionRow, start: number, end: number, until?: number): { days: number; of_days: number } | null {
     const a = anchorOf(r)
-    const zone = zoneOf(r)
-    const of_days = a ? per.daysBetween(per.previousBoundary(a, start), per.nextBoundary(a, start), zone) : per.daysBetween(start, end, zone)
-    let days = a ? per.daysBetween(start, per.nextBoundary(a, start), zone) : of_days
-    if (until !== undefined && until < end) days = Math.min(days, per.daysBetween(start, until, zone) + 1)
+    const of_days = a ? per.daysBetween(per.previousBoundary(a, start), per.nextBoundary(a, start)) : per.daysBetween(start, end)
+    let days = a ? per.daysBetween(start, per.nextBoundary(a, start)) : of_days
+    if (until !== undefined && until < end) days = Math.min(days, per.daysBetween(start, until) + 1)
     days = Math.max(0, Math.min(days, of_days))
     return days >= of_days ? null : { days, of_days }
   }
@@ -463,8 +464,8 @@ export function createStore(fb: FoldBase) {
   /** `product_id` goes on a line only when there is one. */
   const product = (product_id: string | null): { product_id?: string } => (product_id ? { product_id } : {})
   /** A base fee invoiced before its period: says which period it is for. */
-  const advanceLine = (plan: Plan, cents: number, start: number, end: number, zone: string, part: { days: number; of_days: number } | null): InvoiceLine => ({
-    description: `${plan.code} base fee in advance, ${per.dateOf(start, zone)} to ${per.dateOf(end, zone)}${part ? ` (${part.days}/${part.of_days} days)` : ''}`,
+  const advanceLine = (plan: Plan, cents: number, start: number, end: number, part: { days: number; of_days: number } | null): InvoiceLine => ({
+    description: `${plan.code} base fee in advance, ${per.dateOf(start)} to ${per.dateOf(end)}${part ? ` (${part.days}/${part.of_days} days)` : ''}`,
     quantity: 1, unit_price_cents: cents, ...product(plan.product_id),
   })
 
@@ -491,25 +492,24 @@ export function createStore(fb: FoldBase) {
 
     const now = Date.now()
     let period = { start: now, end: per.addMonth(now), started_at: now }
-    let anchor: per.Anchor | null = null
+    let anchor: number | null = null
     if (input.billing_anchor_day !== undefined || input.start_date !== undefined) {
       if (input.billing_anchor_day !== undefined && input.start_date !== undefined) {
         throw new StoreError(400, 'bad_anchor', 'Give billing_anchor_day or start_date, not both')
       }
       if (collection === 'provider') throw new StoreError(400, 'anchor_not_applicable', 'A payment provider sets the periods of what it collects: no anchor or start date')
-      const time_zone = input.time_zone && per.isTimeZone(input.time_zone) ? input.time_zone : 'UTC'
       if (input.start_date !== undefined) {
         const date = per.parseDate(input.start_date)
         if (!date) throw new StoreError(400, 'bad_start_date', `start_date is a date, YYYY-MM-DD (got '${input.start_date}')`)
-        const started_at = per.startOfDate(date, time_zone)
+        const started_at = per.startOfDate(date)
         if (started_at > now) throw new StoreError(400, 'start_date_in_future', `start_date ${input.start_date} is in the future`)
-        anchor = { day: date.day, time_zone }
+        anchor = date.day
         // The anchor period that contains now: nothing before it is created or invoiced.
         period = { start: per.previousBoundary(anchor, now), end: per.nextBoundary(anchor, now), started_at }
       } else {
         const day = input.billing_anchor_day!
         if (!Number.isInteger(day) || day < 1 || day > 31) throw new StoreError(400, 'bad_anchor', 'billing_anchor_day is a day of the month, 1 to 31')
-        anchor = { day, time_zone }
+        anchor = day
         period = { start: now, end: per.nextBoundary(anchor, now), started_at: now }
       }
     }
@@ -535,7 +535,7 @@ export function createStore(fb: FoldBase) {
       plan_id: plan.id, plan_code: plan.code, currency: plan.currency,
       current_period_start: period.start, current_period_end: period.end, started_at: period.started_at,
       short_id: generateShortId(), status, collection,
-      ...(anchor ? { billing_anchor_day: anchor.day, time_zone: anchor.time_zone } : {}), at: now,
+      ...(anchor ? { billing_anchor_day: anchor } : {}), at: now,
     }, audit)
 
     let warning: string | undefined
@@ -554,7 +554,7 @@ export function createStore(fb: FoldBase) {
     const cents = prorate(plan.base_amount_cents, part)
     if (cents <= 0) return
     const inv = await invoicer({
-      customer_id: sub.customer_id, currency: plan.currency, lines: [advanceLine(plan, cents, start, end, zoneOf(sub), part)],
+      customer_id: sub.customer_id, currency: plan.currency, lines: [advanceLine(plan, cents, start, end, part)],
       metadata: { billing_subscription_id: sub.id, billing_period_start: start },
     })
     const { fees } = scoped(org_id)
@@ -565,12 +565,125 @@ export function createStore(fb: FoldBase) {
   const providerManaged = (r: SubscriptionRow) => new StoreError(409, 'managed_by_provider',
     `Collected by ${r.provider}: change or end it through the provider, which reports back here`)
 
+  // ── the withdrawal right ──────────────────────────────────────────────────
+  /** Day 0 is the start date; `days` after it is still inside, the next one is not. 0 days: no window at all. */
+  const within = (days: number, from: number, now: number): boolean => days > 0 && per.daysBetween(from, now) <= days
+  /**
+   * What the right still allows on this subscription: `self_cancel` (a member may cancel at once) and `refund` (no fee
+   * for the days used, and what was invoiced in advance is owed back). A customer who used it, on any subscription here,
+   * has neither on one that started within the cooldown.
+   */
+  async function withdrawalRight(org_id: string, sub: SubscriptionRow, now: number): Promise<{ self_cancel: boolean; refund: boolean }> {
+    const self_cancel = within(policy.self_cancel_days, sub.started_at, now)
+    const refund = within(policy.refund_days, sub.started_at, now)
+    if (!self_cancel && !refund) return { self_cancel, refund }
+    const { q } = scoped(org_id)
+    const res = await q.query<SubscriptionRow>('subscriptions', { where: { customer_id: { eq: sub.customer_id } }, limit: ALL })
+    const used = res.rows.some((r) => r.id !== sub.id && !!r.withdrawn_at && within(policy.withdrawal_cooldown_days, r.withdrawn_at, sub.started_at))
+    return used ? { self_cancel: false, refund: false } : { self_cancel, refund }
+  }
+
+  /**
+   * Record what was invoiced in advance for the periods from the current one on, as owed back. billing refunds nothing
+   * itself. One record per period, written before the cancel, so a retried cancel records it once.
+   */
+  async function recordRefunds(org_id: string, sub: SubscriptionRow, from: number, audit: Audit): Promise<boolean> {
+    const owed: Array<{ period: number; invoice_id: string; amount_cents: number; currency: string }> = []
+    for (const f of await rowsOf<FeeRow>(org_id, 'fees', sub.id)) owed.push({ period: f.period, invoice_id: f.invoice_id, amount_cents: f.total_cents, currency: f.currency })
+    for (const c of await rowsOf<CloseRow>(org_id, 'closes', sub.id)) {
+      if (c.advance_period && c.advance_fee_cents) owed.push({ period: c.advance_period, invoice_id: c.invoice_id, amount_cents: c.advance_fee_cents, currency: c.currency })
+    }
+    const due = owed.filter((o) => o.period >= from)
+    const { refunds } = scoped(org_id)
+    for (const o of due) {
+      try {
+        await refunds.emit(periodStreamId('refund', sub.id, o.period), 0, 'RefundDue', {
+          subscription_id: sub.id, customer_id: sub.customer_id, period: o.period, invoice_id: o.invoice_id,
+          amount_cents: o.amount_cents, currency: o.currency, reason: 'withdrawal', at: Date.now(),
+        }, audit)
+      } catch (e) {
+        if (!(e instanceof FoldBaseError && e.status === 409)) throw e
+      }
+    }
+    return due.length > 0
+  }
+
+  /**
+   * Set or undo "cancel at period end". Each change a non-admin makes counts against the period's limit; asking for what
+   * is already so changes and counts nothing.
+   */
+  async function setCancelAtPeriodEnd(org_id: string, id: string, value: boolean, reason: string, caller: Caller, audit: Audit): Promise<void> {
+    const { subscriptions, version } = scoped(org_id)
+    const at_version = await version(id) // read before the row: a concurrent change makes this write conflict
+    const row = (await subRowByRef(org_id, id))!
+    if (!!row.cancel_at_period_end === value) return
+    const used = row.toggle_period === row.current_period_start ? row.toggle_count ?? 0 : 0
+    if (!caller.admin && used >= policy.cancel_toggles_per_period) {
+      throw new StoreError(429, 'too_many_changes', `Cancel at period end was changed ${used} times this period: try again in the next one, or ask an administrator`)
+    }
+    await subscriptions.emit(id, at_version, 'SubscriptionCancelAtPeriodEndSet', {
+      cancel_at_period_end: value, ...(value ? { reason } : {}),
+      toggle_period: row.current_period_start, toggle_count: used + (caller.admin ? 0 : 1), at: Date.now(),
+    }, audit).catch((e: unknown) => {
+      if (e instanceof FoldBaseError && e.status === 409) throw new StoreError(409, 'conflict', 'Subscription changed concurrently — retry')
+      throw e
+    })
+  }
+
+  /** Undo "cancel at period end", before the period ends. */
+  async function resumeSubscription(org_id: string, ref: string, caller: Caller, audit: Audit): Promise<Subscription> {
+    const row = await subRowByRef(org_id, ref); if (!row) throw new StoreError(404, 'not_found')
+    if (statusOf(row) === 'canceled') throw new StoreError(409, 'already_canceled', 'Subscription is already canceled')
+    if (managedByProvider(row)) throw providerManaged(row)
+    if (collectionOf(row) !== 'invoice') throw new StoreError(409, 'not_invoice_collected', 'A provider collects this subscription: resume it there')
+    if (row.cancel_at_period_end && row.current_period_end <= Date.now()) {
+      throw new StoreError(409, 'period_ended', 'The period has ended: the cancel can no longer be undone')
+    }
+    await setCancelAtPeriodEnd(org_id, row.id, false, '', caller, audit)
+    return (await getSubscription(org_id, row.id))!
+  }
+
+  // ── refunds due ───────────────────────────────────────────────────────────
+  const toRefund = (r: RefundRow): Refund => ({
+    id: r.id, subscription_id: r.subscription_id, customer_id: r.customer_id, period_start: r.period, invoice_id: r.invoice_id,
+    amount_cents: r.amount_cents, currency: r.currency, reason: r.reason, status: r.status, note: r.note || null,
+    created_at: r.created_at, settled_at: r.settled_at ?? null,
+  })
+  /** Newest first, cut by the database. */
+  async function listRefunds(org_id: string, opts: { status?: RefundStatus; page?: { limit: number; offset: number } } = {}): Promise<Refund[]> {
+    const { q } = scoped(org_id)
+    const res = await q.query<RefundRow>('refunds', {
+      ...(opts.status ? { where: { status: { eq: opts.status } } } : {}),
+      sort: ['-created_at', '-id'], ...(opts.page ?? { limit: 500 }),
+    })
+    return res.rows.map(toRefund)
+  }
+  /** Say that somebody gave the money back, and how. */
+  async function settleRefund(org_id: string, id: string, note: string, audit: Audit): Promise<Refund> {
+    const { q, refunds, version } = scoped(org_id)
+    const find = async () => (await q.query<RefundRow>('refunds', { where: { id: { eq: id } }, limit: 1 })).rows[0]
+    const at_version = await version(id)
+    const row = await find()
+    if (!row) throw new StoreError(404, 'not_found', `Refund not found: ${id}`)
+    if (row.status === 'settled') throw new StoreError(409, 'already_settled', 'This refund is already settled')
+    await refunds.emit(id, at_version, 'RefundSettled', { note, at: Date.now() }, audit).catch((e: unknown) => {
+      if (e instanceof FoldBaseError && e.status === 409) throw new StoreError(409, 'already_settled', 'This refund is already settled')
+      throw e
+    })
+    return toRefund((await find())!)
+  }
+
   /**
    * End a subscription. An invoice-collected one either stops at the end of its period (`at_period_end`: the close that
    * ends the period invoices it and cancels) or now, in which case the current period is closed and invoiced up to now
-   * first. A fee already invoiced in advance is not credited back.
+   * first.
+   *
+   * Cancelling at once is a member's only inside the withdrawal window; later it takes `billing.subscription.manage`.
+   * Inside the refund window no fee is charged for the days used (usage still is) and a fee invoiced in advance is
+   * recorded as owed back; outside it nothing is credited. A provider-collected subscription nobody charges yet is not
+   * held to any of this.
    */
-  async function cancelSubscription(org_id: string, ref: string, input: CancelInput, audit: Audit, invoicer: Invoicer): Promise<Subscription> {
+  async function cancelSubscription(org_id: string, ref: string, input: CancelInput, caller: Caller, audit: Audit, invoicer: Invoicer): Promise<Subscription> {
     const row = await subRowByRef(org_id, ref); if (!row) throw new StoreError(404, 'not_found')
     if (statusOf(row) === 'canceled') throw new StoreError(409, 'already_canceled', 'Subscription is already canceled')
     // Ending it here while the provider keeps charging would be a customer
@@ -580,13 +693,25 @@ export function createStore(fb: FoldBase) {
     const { subscriptions, version } = scoped(org_id)
     if (input.at_period_end) {
       if (collectionOf(row) !== 'invoice') throw new StoreError(409, 'not_invoice_collected', 'A provider collects this subscription: cancel at period end is the provider\'s to report')
-      if (!row.cancel_at_period_end) {
-        await subscriptions.emit(row.id, await version(row.id), 'SubscriptionCancelAtPeriodEndSet', { cancel_at_period_end: true, reason: input.reason, at: Date.now() }, audit)
-      }
+      await setCancelAtPeriodEnd(org_id, row.id, true, input.reason, caller, audit)
       return (await getSubscription(org_id, row.id))!
     }
-    if (collectionOf(row) === 'invoice' && statusOf(row) === 'active') await closeForCancel(org_id, row, audit, invoicer)
-    await subscriptions.emit(row.id, await version(row.id), 'SubscriptionCanceled', { reason: input.reason, at: Date.now() }, audit)
+    let withdrawn_at: number | undefined
+    if (collectionOf(row) === 'invoice' && statusOf(row) === 'active') {
+      const now = Date.now()
+      const right = await withdrawalRight(org_id, row, now)
+      if (!caller.admin && !right.self_cancel) {
+        throw new StoreError(403, 'forbidden', 'Past the withdrawal window an administrator cancels at once; you can cancel at period end',
+          { permission: 'billing.subscription.manage' })
+      }
+      const plan = await getPlan(org_id, row.plan_id)
+      await closeForCancel(org_id, row, { waive_fee: right.refund }, audit, invoicer)
+      const refunded = right.refund && await recordRefunds(org_id, row, row.current_period_start, audit)
+      // Used, and so not to be had again for a while: a refund, or a member's own cancel, of a plan that has a fee.
+      const used = refunded || (!!plan && plan.base_amount_cents > 0 && (right.refund || (right.self_cancel && !caller.admin)))
+      if (used) withdrawn_at = now
+    }
+    await subscriptions.emit(row.id, await version(row.id), 'SubscriptionCanceled', { reason: input.reason, ...(withdrawn_at ? { withdrawn_at } : {}), at: Date.now() }, audit)
     return (await getSubscription(org_id, row.id))!
   }
 
@@ -654,8 +779,9 @@ export function createStore(fb: FoldBase) {
    * rates the subscriptions that have it.
    *
    * `until`: the subscription ends then, so only that part of the period is charged. `last`: nothing follows this period.
+   * `waive_fee`: the period's own fee is not charged (a withdrawal).
    */
-  async function computePeriod(org_id: string, sub: SubscriptionRow, plan: Plan, period: number, opts: { until?: number; last?: boolean } = {}) {
+  async function computePeriod(org_id: string, sub: SubscriptionRow, plan: Plan, period: number, opts: { until?: number; last?: boolean; waive_fee?: boolean } = {}) {
     const current = period === sub.current_period_start
     const end = current ? sub.current_period_end : periodEndFrom(sub, period)
     const { q } = scoped(org_id)
@@ -684,7 +810,7 @@ export function createStore(fb: FoldBase) {
 
     const invoice_attached = !!(await rowById(org_id, 'attachments', periodStreamId('attach', sub.id, period)))
     const proration = shortPeriod(sub, period, end, opts.until)
-    const base_amount_cents = invoice_attached || (await feeInvoiced(org_id, sub.id, period)) ? 0 : prorate(plan.base_amount_cents, proration)
+    const base_amount_cents = opts.waive_fee || invoice_attached || (await feeInvoiced(org_id, sub.id, period)) ? 0 : prorate(plan.base_amount_cents, proration)
     // The next period's fee, in advance: only for a subscription that goes on.
     const goesOn = !opts.last && opts.until === undefined && current && collectionOf(sub) === 'invoice' && statusOf(sub) === 'active' && !sub.cancel_at_period_end
     const advance_fee_cents = goesOn && plan.bill_base === 'advance' ? plan.base_amount_cents : 0
@@ -730,7 +856,7 @@ export function createStore(fb: FoldBase) {
       // with the exact price in its text.
       out.push({ description: `${label}${included ? ' usage above the included' : ''} @ ${l.unit_price_text}`, quantity: 1, unit_price_cents: l.overage_cents, ...product(l.product_id) })
     }
-    if (r.advance_fee_cents > 0) out.push(advanceLine(plan, r.advance_fee_cents, r.end, periodEndFrom(sub, r.end), zoneOf(sub), null))
+    if (r.advance_fee_cents > 0) out.push(advanceLine(plan, r.advance_fee_cents, r.end, periodEndFrom(sub, r.end), null))
     return out
   }
   /** What the close records per metric. */
@@ -827,7 +953,7 @@ export function createStore(fb: FoldBase) {
 
   // ── period close (ADR-011 §3) ─────────────────────────────────────────────--
   /** Deterministic per-(subscription, period) stream ids → one close, one first fee and one attached invoice per period. */
-  function periodStreamId(kind: 'close' | 'fee' | 'attach', subscription_id: string, period: number): string {
+  function periodStreamId(kind: 'close' | 'fee' | 'attach' | 'refund', subscription_id: string, period: number): string {
     return createHash('sha256').update(`${kind}:${subscription_id}:${period}`).digest('hex')
   }
   async function rowById<T>(org_id: string, table: 'closes' | 'fees' | 'attachments', id: string): Promise<T | null> {
@@ -897,7 +1023,7 @@ export function createStore(fb: FoldBase) {
    * An immediate cancel closes the current period up to now. Periods that ended and were never closed are invoiced whole
    * first (nothing in advance for what follows). A period already closed (a forced close) stays as it was.
    */
-  async function closeForCancel(org_id: string, row: SubscriptionRow, audit: Audit, invoicer: Invoicer): Promise<void> {
+  async function closeForCancel(org_id: string, row: SubscriptionRow, o: { waive_fee: boolean }, audit: Audit, invoicer: Invoicer): Promise<void> {
     const plan = await getPlan(org_id, row.plan_id)
     if (!plan) return // nothing to rate it with (a plan deleted before 1.2.0): it can still be ended
     const closed = (sub: SubscriptionRow) => rowById(org_id, 'closes', periodStreamId('close', sub.id, sub.current_period_start))
@@ -905,7 +1031,7 @@ export function createStore(fb: FoldBase) {
     const now = Date.now()
     while (sub.current_period_end <= now) {
       if (!(await closed(sub))) {
-        const r = await computePeriod(org_id, sub, plan, sub.current_period_start, { last: true })
+        const r = await computePeriod(org_id, sub, plan, sub.current_period_start, { last: true, waive_fee: o.waive_fee })
         await invoicePeriod(org_id, sub, plan, r, { period_end: sub.current_period_end }, audit, invoicer)
       }
       if (sub.cancel_at_period_end) return // it ended there
@@ -915,7 +1041,7 @@ export function createStore(fb: FoldBase) {
       sub = next
     }
     if (await closed(sub)) return
-    const r = await computePeriod(org_id, sub, plan, sub.current_period_start, { until: now })
+    const r = await computePeriod(org_id, sub, plan, sub.current_period_start, { until: now, waive_fee: o.waive_fee })
     await invoicePeriod(org_id, sub, plan, r, { period_end: Math.max(sub.current_period_start, now) }, audit, invoicer)
   }
   /** Close one subscription's current period: rate → invoice → marker → roll. Each
@@ -1018,8 +1144,7 @@ export function createStore(fb: FoldBase) {
       periods.set(s, earliest)
       earliest = s
     }
-    const zone = zoneOf(sub)
-    const dateOf = (ms: number) => per.dateOf(ms, zone)
+    const dateOf = per.dateOf
     // Epoch ms names a period by its start; a date, the period that contains it (the one starting that day first).
     const wanted = input.period_start
     let start: number | undefined
@@ -1062,6 +1187,7 @@ export function createStore(fb: FoldBase) {
     listPlans, getPlan, createPlan, updatePlan, archivePlan,
     listSubscriptions, getSubscription, createSubscription, cancelSubscription, changePlan, reconcileProvider,
     recordUsage, listUsage, rateSubscriptionPeriod, setSubscriptionLimits,
+    resumeSubscription, listRefunds, settleRefund,
     closePeriods,
   }
 }

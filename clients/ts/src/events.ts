@@ -120,9 +120,8 @@ export const SubscriptionEvents = defineAggregate('subscription', {
     // `invoice`, which is what those subscriptions were.
     status: z.enum(['incomplete', 'active']),
     collection: Collection,
-    // An anchored subscription (1.4.0): its periods run from anchor day to anchor day in this time zone. Absent otherwise.
+    // An anchored subscription (1.4.0): its periods run from anchor day to anchor day, in UTC. Absent otherwise.
     billing_anchor_day: z.number().int().optional(),
-    time_zone: z.string().optional(),
     at: z.number().int(),
   }),
   // Advance to the next period (period-close, F4d).
@@ -133,6 +132,8 @@ export const SubscriptionEvents = defineAggregate('subscription', {
   }),
   SubscriptionCanceled: z.object({
     reason: z.string(),
+    // Set when this cancel used the customer's withdrawal right (1.4.0): the cooldown counts from here.
+    withdrawn_at: z.number().int().optional(),
     at: z.number().int(),
   }),
   // ── written only by the provider path (PUT /subscriptions/:ref/provider) ──
@@ -156,11 +157,14 @@ export const SubscriptionEvents = defineAggregate('subscription', {
   // A deal with one customer (1.1.0): limits that win over the plan's, per key. Same shape as a plan's
   // `limits` ('{}' clears it). Absent on every earlier event: no override.
   SubscriptionLimitsSet: z.object({ limits_override: z.string(), at: z.number().int() }),
-  // The customer asked to stop at the end of the period; still active until then.
+  // The customer asked to stop at the end of the period (still active until then), or took that back.
   SubscriptionCancelAtPeriodEndSet: z.object({
     cancel_at_period_end: z.boolean(),
     // Why (1.4.0, invoice-collected): becomes `ended_reason` when the last period is closed.
     reason: z.string().optional(),
+    // How many changes non-admins made in the period starting at `toggle_period` (1.4.0); absent from a provider's report.
+    toggle_period: z.number().int().optional(),
+    toggle_count: z.number().int().optional(),
     at: z.number().int(),
   }),
 })
@@ -220,6 +224,25 @@ export const FeeEvents = defineAggregate('fee', {
     currency: z.string(),
     at: z.number().int(),
   }),
+})
+
+// ── refund due (1.4.0) ───────────────────────────────────────────────────────
+// A fee invoiced in advance and withdrawn from: owed back to the customer. billing refunds nothing; a person does and
+// settles it. Stream sha256('refund:' + subscription_id + ':' + period): one per subscription-period.
+export const RefundReason = z.enum(['withdrawal'])
+export type RefundReason = z.infer<typeof RefundReason>
+export const RefundEvents = defineAggregate('refund', {
+  RefundDue: z.object({
+    subscription_id: z.string().min(1),
+    customer_id: z.string().min(1),
+    period: z.number().int(),
+    invoice_id: z.string().min(1),
+    amount_cents: z.number().int(),
+    currency: z.string(),
+    reason: RefundReason,
+    at: z.number().int(),
+  }),
+  RefundSettled: z.object({ note: z.string(), at: z.number().int() }),
 })
 
 // ── attachment (an invoice issued elsewhere, 1.3.0) ──────────────────────────

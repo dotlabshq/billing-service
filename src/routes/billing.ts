@@ -7,7 +7,7 @@ import { createCustomersClient, CustomersError } from '@baseworks/customers'
 import { createInvoiceClient, InvoiceError } from '@baseworks/invoice'
 import { auditOf, requireAuth } from '../lib/auth.js'
 import { acquireLock } from '../lib/lock.js'
-import { permit, type OrgAccess } from '../lib/org.js'
+import { may, permit, type OrgAccess } from '../lib/org.js'
 import { StoreError, pageOfList, type Store, type Invoicer, type FoundInvoice, type PageInput } from '../store.js'
 
 const Agg = z.enum(['count', 'sum', 'max'])
@@ -34,6 +34,7 @@ const CreateSub = z.object({
 }).refine((d) => d.billing_anchor_day === undefined || d.start_date === undefined, { message: 'Give billing_anchor_day or start_date, not both' })
 const CancelSub = z.object({ reason: z.string().optional(), at_period_end: z.boolean().optional() })
 const ChangePlan = z.object({ plan_id: z.string().min(1) })
+const SettleRefund = z.object({ note: z.string().trim().min(1).max(1000) })
 const AttachInvoice = z.object({ invoice_id: z.string().min(1), period_start: z.union([z.number().int(), z.string().regex(/^\d{4}-\d{2}-\d{2}$/)]) })
 const ProviderState = z.object({
   provider: z.string().min(1),
@@ -138,6 +139,9 @@ export function billingRouter(store: Store, orgBaseUrl: string, customersBaseUrl
   const close = permit(org, 'billing.close', { service: false })
   // Attaching an invoice decides that a period is not invoiced again: the seller's own decision.
   const attach = permit(org, 'billing.invoice.attach', { service: false })
+  // What is owed back to customers, and saying it was paid back: an administrator's.
+  const refundRead = permit(org, 'billing.refund.read', { service: false })
+  const manage = permit(org, 'billing.subscription.manage', { service: false })
   // The provider path: what a payment provider reports about a subscription it collects. Only a plane service
   // (stripe-service, from a verified Stripe webhook) may say "the customer paid" — a person or an org's integration
   // saying it would be a free subscription. No permission names it: it is a service's, or nobody's.
@@ -178,15 +182,10 @@ export function billingRouter(store: Store, orgBaseUrl: string, customersBaseUrl
       return { id: fin.id, number: fin.number }
     }
   }
-  /** The organization's time zone is the one it numbers its invoices in; UTC while it has not set one. */
-  async function orgTimeZone(org_id: string, token: string): Promise<string> {
-    try {
-      return (await invoicesFor(org_id, token).getNumbering())?.time_zone || 'UTC'
-    } catch (e) {
-      // Guessing would put the subscription's boundaries on the wrong day for good.
-      throw new StoreError(502, 'invoice_unavailable', `The organization's time zone could not be read from invoice-service: ${(e as Error).message}`)
-    }
-  }
+  /** Who a cancel or a resume is by: someone who may manage subscriptions, or not. Cannot ask is not "yes" and not "no". */
+  const callerOf = async (c: Parameters<typeof may>[1]) => ({
+    admin: await may(org, c, 'billing.subscription.manage').catch((e: unknown) => { throw new StoreError(502, 'authz_unavailable', (e as Error).message) }),
+  })
   /** The close's lock, also taken by a cancel and an attach: no two of them decide one period's invoice at once. */
   async function locked<T>(org_id: string, run: (configured: boolean) => Promise<T>): Promise<T> {
     // No cache means no lock, in production too: the close still runs and its
@@ -241,11 +240,9 @@ export function billingRouter(store: Store, orgBaseUrl: string, customersBaseUrl
   app.post('/subscriptions', subscribe, body(CreateSub), async (c) => {
     const input = c.req.valid('json')
     const customer = await resolveCustomer(orgOf(c), realmOf(c), input.customer_id).catch(fail)
-    const anchored = input.billing_anchor_day !== undefined || input.start_date !== undefined
-    const time_zone = anchored ? await orgTimeZone(orgOf(c), realmOf(c)) : undefined
     const created = await store.createSubscription(orgOf(c), {
       customer_id: customer.id, customer_name: customer.name, plan_ref: input.plan_id, collection: input.collection,
-      billing_anchor_day: input.billing_anchor_day, start_date: input.start_date, time_zone,
+      billing_anchor_day: input.billing_anchor_day, start_date: input.start_date,
     }, auditOf(c, { org_id: orgOf(c) }), invoicerFor(orgOf(c), realmOf(c))).catch(fail)
     // `{ subscription }`, and `warning` when a first advance fee could not be invoiced.
     return c.json(created, 201)
@@ -263,8 +260,32 @@ export function billingRouter(store: Store, orgBaseUrl: string, customersBaseUrl
     const invoicer: Invoicer = (o) => raise(o).catch((e: unknown) => {
       throw new StoreError(502, 'invoice_failed', `The current period could not be invoiced, so nothing was canceled: ${(e as Error).message}`)
     })
-    const subscription = await locked(org_id, () => store.cancelSubscription(org_id, c.req.param('ref'), { reason: reason ?? '', at_period_end }, auditOf(c, { org_id }), invoicer).catch(fail))
+    const caller = await callerOf(c)
+    const subscription = await locked(org_id, () => store.cancelSubscription(org_id, c.req.param('ref'), { reason: reason ?? '', at_period_end }, caller, auditOf(c, { org_id }), invoicer).catch(fail))
     return c.json({ subscription })
+  })
+  // Undo "cancel at period end".
+  app.post('/subscriptions/:ref/resume', subscribe, async (c) => {
+    const org_id = orgOf(c)
+    const subscription = await store.resumeSubscription(org_id, c.req.param('ref'), await callerOf(c), auditOf(c, { org_id })).catch(fail)
+    return c.json({ subscription })
+  })
+
+  // Fees owed back after a withdrawal. billing refunds nothing: somebody does, and says so here.
+  app.get('/refunds', refundRead, async (c) => {
+    const status = c.req.query('status')
+    if (status !== undefined && status !== 'due' && status !== 'settled') return c.json({ error: 'bad_status', message: 'status is due or settled' }, 400)
+    const page = pageQuery(c)
+    const of = status ? { status: status as 'due' | 'settled' } : {}
+    if (!isPaged(page)) return c.json({ refunds: await store.listRefunds(orgOf(c), of).catch(fail) })
+    const limit = page.limit ?? 500, offset = page.offset ?? 0
+    const rows = await store.listRefunds(orgOf(c), { ...of, page: { limit: limit + 1, offset } }).catch(fail)
+    return c.json({ refunds: rows.slice(0, limit), next_offset: rows.length > limit ? offset + limit : null })
+  })
+  app.post('/refunds/:id/settle', manage, body(SettleRefund), async (c) => {
+    const org_id = orgOf(c)
+    const refund = await store.settleRefund(org_id, c.req.param('id'), c.req.valid('json').note, auditOf(c, { org_id })).catch(fail)
+    return c.json({ refund })
   })
 
   app.post('/subscriptions/:ref/plan', subscribe, body(ChangePlan), async (c) => {

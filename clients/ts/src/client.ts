@@ -8,6 +8,7 @@ import type {
   CreatePlanInput, UpdatePlanInput,
   CreateSubscriptionInput, RecordUsageInput, ProviderSubscriptionState,
   PageOptions, SubscriptionInvoice, ListSubscriptionInvoicesOptions, AttachInvoiceInput, CancelSubscriptionOptions, CreatedSubscription,
+  Refund, ListRefundsOptions,
 } from './types.js'
 
 export type {
@@ -25,6 +26,7 @@ export type {
   CreateSubscriptionInput, RecordUsageInput, ProviderSubscriptionState,
   AttachmentRow, PageOptions, SubscriptionInvoice, ListSubscriptionInvoicesOptions, AttachInvoiceInput,
   BillBase, CoveredUsage, FeeRow, CancelSubscriptionOptions, CreatedSubscription,
+  Refund, RefundRow, RefundStatus, RefundReason, ListRefundsOptions,
 } from './types.js'
 
 export interface BillingClientOptions {
@@ -221,6 +223,21 @@ export class BillingClient {
   async cancelSubscription(ref: string, reason?: string, opts: CancelSubscriptionOptions = {}): Promise<Subscription> {
     const body = { reason: reason ?? '', ...(opts.at_period_end ? { at_period_end: true } : {}) }
     return oldNamesOnSubscription((await this.api<{ subscription: Subscription }>('POST', `/subscriptions/${ref}/cancel`, body)).subscription)
+  }
+  /** Undo "cancel at period end", before the period ends (`too_many_changes`: wait for the next period). */
+  async resumeSubscription(ref: string): Promise<Subscription> {
+    return oldNamesOnSubscription((await this.api<{ subscription: Subscription }>('POST', `/subscriptions/${ref}/resume`, {})).subscription)
+  }
+  /** Fees owed back after a withdrawal, newest first (`billing.refund.read`). */
+  async listRefunds(opts: ListRefundsOptions = {}): Promise<Refund[]> {
+    return (await this.listRefundsPage(opts)).refunds
+  }
+  listRefundsPage(opts: ListRefundsOptions = {}): Promise<{ refunds: Refund[]; next_offset?: number | null }> {
+    return this.api('GET', `/refunds${query({ status: opts.status, limit: opts.limit, offset: opts.offset })}`)
+  }
+  /** Say a refund was paid back, with how (`billing.subscription.manage`). billing moves no money. */
+  async settleRefund(id: string, note: string): Promise<Refund> {
+    return (await this.api<{ refund: Refund }>('POST', `/refunds/${id}/settle`, { note })).refund
   }
   /**
    * Set what is different for one customer: `limits_override` wins over the plan's limits per key (`null` for a key is

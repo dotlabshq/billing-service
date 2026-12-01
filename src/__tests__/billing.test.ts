@@ -508,13 +508,11 @@ describe('period close', () => {
   it('a canceled subscription is skipped, and says why', async () => {
     const { subscription } = await scaffold()
     await app.post(`/subscriptions/${subscription.id}/cancel`, {})
-    // The cancel invoiced the days used (1.3.0); the close adds nothing.
-    expect(invoicesRaised).toHaveLength(1)
 
     const { report } = await json<CloseReport>(await app.post('/close', { subscription_id: subscription.id, force: true }))
     expect(report.closed).toHaveLength(0)
     expect(report.skipped[0]).toMatchObject({ status: 'skipped', reason: 'canceled' })
-    expect(invoicesRaised).toHaveLength(1)
+    expect(invoicesRaised).toHaveLength(0) // canceled inside the withdrawal window: nothing for the days used (1.4.0)
   })
 
   it('reports that it ran without a lock', async () => {

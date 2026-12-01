@@ -8,6 +8,7 @@ import { BILLING_ACTIONS, type BillingAction } from '../lib/org.js'
 // @ts-expect-error — plain ESM helper, no types
 import { bootServer, signJwt } from '../../../foldbase/conformance/harness.mjs'
 import { createApp, registerDefinitions } from '../app.js'
+import type { CancelPolicy } from '../lib/policy.js'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const FB_SECRET = 'billing-service-foldbase-sec-32ch'
@@ -55,7 +56,7 @@ export function makeServiceToken(name = 'svc'): string {
 /** What a role is allowed by this service's manifest, the way org-service would answer. */
 const READ = ['billing.read']
 const MEMBER = [...READ, 'billing.subscribe', 'billing.meter']
-const ADMIN = [...MEMBER, 'billing.configure', 'billing.close', 'billing.invoice.attach']
+const ADMIN = [...MEMBER, 'billing.configure', 'billing.close', 'billing.subscription.manage', 'billing.refund.read', 'billing.invoice.attach']
 const BY_ROLE: Record<string, string[]> = { viewer: READ, member: MEMBER, admin: ADMIN, owner: ADMIN }
 
 /** Every invoice this service raised while a test ran (the body invoice-service received). */
@@ -175,7 +176,7 @@ export function fakeOrgService(
  * An app on the shared foldbase, with `orgId` as the org every request names
  * unless it says otherwise.
  */
-export async function makeTestApp(fb: TestFoldBase, orgId: string) {
+export async function makeTestApp(fb: TestFoldBase, orgId: string, policy?: CancelPolicy) {
   const client = new FoldBase({ baseUrl: fb.base, token: fb.svcToken, tenant: 'unused' })
   await registerDefinitions(client)
   // No answer is remembered between requests: each test sets its own org-service.
@@ -185,6 +186,7 @@ export async function makeTestApp(fb: TestFoldBase, orgId: string) {
     customersBaseUrl: 'http://customers.test',
     invoiceBaseUrl: 'http://invoice.test',
     kv: null,
+    ...(policy ? { policy } : {}),
   })
 
   function req(method: string, path: string, body?: unknown, o: { token?: string; org?: string | null } = {}) {

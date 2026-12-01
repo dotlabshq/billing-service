@@ -1,4 +1,4 @@
-import type { MiddlewareHandler } from 'hono'
+import type { Context, MiddlewareHandler } from 'hono'
 import { signHs256Jwt } from '@baseworks/auth/jwt'
 import { credentialKey } from '@baseworks/auth/principal'
 import { can, type PermissionSet } from '@baseworks/core/permissions'
@@ -38,6 +38,10 @@ export const BILLING_ACTIONS = {
   'billing.configure': { min_role: 'admin', access: 'write' },
   // Closing periods into invoices. Money is raised from it, so an administrator's too.
   'billing.close': { min_role: 'admin', access: 'write' },
+  // Cancelling at once past the withdrawal window, changing "cancel at period end" without limit, settling a refund.
+  'billing.subscription.manage': { min_role: 'admin', access: 'write' },
+  // Reading what is owed back to customers.
+  'billing.refund.read': { min_role: 'admin', access: 'read' },
   // Saying an invoice issued elsewhere is a period's invoice: the close then raises none for it.
   'billing.invoice.attach': { min_role: 'admin', access: 'write' },
 } as const
@@ -103,6 +107,20 @@ export function orgAccess(baseUrl: string, env: Env = process.env, fetchImpl?: t
   }
 }
 
+/** What the request's credential may do in its organization. The memory is the credential's, not the person's. */
+function permissionsOf(org: OrgAccess, c: Context): Promise<PermissionSet> {
+  const auth = c.get('auth') as { principal: Parameters<typeof credentialKey>[0] }
+  return org.permissions(c.get('bearer'), c.get('org_id'), credentialKey(auth.principal))
+}
+
+/**
+ * Whether the caller may also do `action`, for a route open to more people that treats some of them differently. A
+ * service token is not a person with a role: never.
+ */
+export async function may(org: OrgAccess, c: Context, action: BillingAction): Promise<boolean> {
+  return c.get('org_role') !== 'service' && can(await permissionsOf(org, c), action)
+}
+
 /**
  * The gate on one route: may this caller do `action` in the request's
  * organization? Runs after `requireAuth` and `requireOrg`.
@@ -122,11 +140,9 @@ export function permit(org: OrgAccess, action: BillingAction, opts: { service?: 
       }
       return next()
     }
-    const auth = c.get('auth') as { principal: Parameters<typeof credentialKey>[0] }
     let set: PermissionSet
     try {
-      // The memory is the credential's, not the person's.
-      set = await org.permissions(c.get('bearer'), c.get('org_id'), credentialKey(auth.principal))
+      set = await permissionsOf(org, c)
     } catch (e) {
       // Cannot ask is not "yes".
       return c.json({ error: 'authz_unavailable', message: (e as Error).message }, 502)

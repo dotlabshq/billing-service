@@ -10,15 +10,22 @@ change** (see Changed).
 
 ### Added
 - `POST /subscriptions` takes `billing_anchor_day` (1-31) or `start_date` (`YYYY-MM-DD`, not in the future), invoice
-  collection only. Periods run from anchor to anchor (a short month clamps, the anchor does not drift) at local midnight in
-  the organization's time zone: invoice-service numbering's `time_zone`, UTC if unset. A short first period's fee is
-  prorated by days. A past start date invoices no past period; its months, and up to 60 before it, take attached invoices.
+  collection only. Periods run from anchor to anchor (a short month clamps, the anchor does not drift). **All times are
+  UTC**; a UI converts for the viewer. A short first period's fee is prorated by days. A past start date invoices no past period; its months, and up to 60 before it, take attached invoices.
 - Plans: `included_usage_cents`, `bill_base: 'arrears' | 'advance'`, `product_id`. Charges: `draws_on_included`
   (default true), `product_id`. Included usage is split pro rata; only the overage is invoiced.
 - Advance: the first fee is invoiced when the subscription starts (`warning` in the answer if that fails), then each close
   invoices the ended period's usage and the next period's fee on one invoice. The invoices list has `kind: 'fee'`.
 - `product_id` is put on every invoice line billing raises. It is not checked against a catalog.
-- `POST /subscriptions/:id/cancel` takes `at_period_end` (invoice collection).
+- `POST /subscriptions/:id/cancel` takes `at_period_end` (invoice collection); `POST /subscriptions/:id/resume` undoes it
+  before the period ends. A non-admin may set or undo it 3 times a period (`429 too_many_changes`).
+- **Withdrawal:** an immediate cancel within 14 days of the start charges no fee for the days used (usage still is), and a
+  fee invoiced in advance is recorded as `RefundDue`. billing refunds nothing: `GET /refunds`, `POST /refunds/:id/settle`
+  (`RefundSettled`). Once per customer per 365 days.
+- New actions `billing.subscription.manage` and `billing.refund.read` (admin). Settings `BILLING_SELF_CANCEL_DAYS`,
+  `BILLING_REFUND_DAYS`, `BILLING_WITHDRAWAL_COOLDOWN_DAYS`, `BILLING_CANCEL_TOGGLES_PER_PERIOD`.
+- MCP `billing_resume_subscription`, `billing_list_refunds`, `billing_settle_refund`; CLI `subscriptions resume`,
+  `refunds ls | settle`.
 - Ratings answer `covered_cents`, `advance_fee_cents`, `proration`, `included_usage_cents`, and `covered_cents` /
   `overage_cents` per line. `PeriodClosed` records `usage` per metric (total, covered, overage).
 - Client, CLI (`--anchor-day`, `--start-date`, `--included`, `--bill-base`, `--product`, `--flat-charge`,
@@ -26,16 +33,19 @@ change** (see Changed).
 
 ### Changed
 - **An immediate cancel of an invoice-collected subscription now invoices**: the current period up to today (fee by days,
-  plus usage), after any ended period never closed. If the invoice cannot be raised nothing is canceled
-  (`502 invoice_failed`). It takes the close's lock (`409 close_in_progress`).
+  plus usage; no fee inside the withdrawal window), after any ended period never closed. If the invoice cannot be raised
+  nothing is canceled (`502 invoice_failed`). It takes the close's lock (`409 close_in_progress`).
+- **Cancelling at once is a member's only inside the withdrawal window**; later, or inside the cooldown, it takes
+  `billing.subscription.manage` (`403`). A service token counts as a member. Provider-collected subscriptions are unchanged.
 - **New plan codes are checked**: `^[a-z0-9][a-z0-9_-]{1,39}$` and not shaped like a short id (`400 bad_code`). Existing
   codes keep working.
 - An attach is refused for a period whose fee billing invoiced in advance. For an anchored subscription an attach date is
-  read in its time zone, and the months before its first period run from anchor to anchor.
+  a UTC date, and the months before its first period run from anchor to anchor.
 
 ### Upgrade notes
 - Deploy billing-service before the MCP host takes this client: an older service **silently ignores** the new fields.
-- New read model `fees` and new columns, registered at boot; no rebuild.
+- New read models `fees` and `refunds` and new columns, registered at boot; no rebuild. The two new actions are
+  registered with org-service at boot.
 - **No rollback once a plan or subscription uses a 1.4.0 field**: an older service bills usage without the included amount,
   bills an advance fee a second time at close, and does not end a subscription canceled at period end.
 

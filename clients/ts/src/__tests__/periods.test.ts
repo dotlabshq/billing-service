@@ -15,7 +15,8 @@ const PLAN_FIELDS = {
   code: 'hobby', name: 'Hobby', currency: 'EUR', base_amount_cents: 500, included_usage_cents: 500, bill_base: 'advance' as const, product_id: 'prod_plan',
   charges: [{ metric_code: 'compute', unit_amount_cents: 1, product_id: 'prod_c' }, { metric_code: 'ipv4', unit_amount_cents: 300, draws_on_included: false }],
 }
-const SUB = { id: 's-1', short_id: 's1', customer_id: 'c1', customer_name: 'Acme', plan_code: 'hobby', status: 'active', currency: 'EUR', current_period_start: 0, current_period_end: 0, billing_anchor_day: 1, time_zone: 'UTC' }
+const SUB = { id: 's-1', short_id: 's1', customer_id: 'c1', customer_name: 'Acme', plan_code: 'hobby', status: 'active', currency: 'EUR', current_period_start: 0, current_period_end: 0, billing_anchor_day: 1 }
+const REFUND = { id: 'r1', subscription_id: 's-1', customer_id: 'c1', period_start: 0, invoice_id: 'inv_1', amount_cents: 500, currency: 'EUR', reason: 'withdrawal', status: 'due', note: null, created_at: 0, settled_at: null }
 
 describe('the client', () => {
   const seen: Array<[string, string, unknown]> = []
@@ -26,6 +27,18 @@ describe('the client', () => {
       seen.push([init?.method ?? 'GET', new URL(String(url)).pathname, init?.body ? JSON.parse(String(init.body)) : undefined])
       return new Response(JSON.stringify(answer), { status: 200 })
     }) as unknown as typeof fetch,
+  })
+
+  it('resumes, lists refunds with their filter and page, and settles with a note', async () => {
+    seen.length = 0
+    answer = { subscription: SUB }
+    await client.resumeSubscription('s1')
+    answer = { refunds: [REFUND], next_offset: null }
+    expect(await client.listRefunds({ status: 'due', limit: 5, offset: 10 })).toEqual([REFUND])
+    answer = { refund: { ...REFUND, status: 'settled' } }
+    expect((await client.settleRefund('r1', 'wire 42')).status).toBe('settled')
+    expect(seen).toEqual([['POST', '/subscriptions/s1/resume', {}], ['GET', '/refunds', undefined], ['POST', '/refunds/r1/settle', { note: 'wire 42' }]])
+    seen.length = 0
   })
 
   it('sends the plan, anchor, start date and cancel fields as given; a warning comes back on the subscription', async () => {
@@ -57,6 +70,9 @@ describe('the MCP tools', () => {
     cancelSubscription: async (...a: unknown[]) => { calls.push(['cancelSubscription', ...a]); return { id: 's1' } },
     createPlan: async (a: unknown) => { calls.push(['createPlan', a]); return { id: 'p9' } },
     updatePlan: async (...a: unknown[]) => { calls.push(['updatePlan', ...a]); return { id: 'p9' } },
+    resumeSubscription: async (...a: unknown[]) => { calls.push(['resumeSubscription', ...a]); return { id: 's1' } },
+    listRefundsPage: async (...a: unknown[]) => { calls.push(['listRefunds', ...a]); return { refunds: [REFUND], next_offset: null } },
+    settleRefund: async (...a: unknown[]) => { calls.push(['settleRefund', ...a]); return { ...REFUND, status: 'settled' } },
   }
   async function session() {
     const [a, b] = InMemoryTransport.createLinkedPair()
@@ -85,6 +101,22 @@ describe('the MCP tools', () => {
       ['cancelSubscription', 's1', 'bye', { at_period_end: true }],
       ['cancelSubscription', 's1', undefined, {}],
     ])
+  })
+
+  it('resume, refunds and settle; their inputs are strict too', async () => {
+    const c = await session()
+    expect(out(await c.callTool({ name: 'billing_resume_subscription', arguments: { ref: 's1' } }))).toEqual({ subscription: { id: 's1' } })
+    expect(out(await c.callTool({ name: 'billing_list_refunds', arguments: { status: 'due' } }))).toEqual({ refunds: [REFUND], next: null })
+    expect(out(await c.callTool({ name: 'billing_settle_refund', arguments: { id: 'r1', note: 'wire 42' } })).refund.status).toBe('settled')
+    expect(calls).toEqual([['resumeSubscription', 's1'], ['listRefunds', { status: 'due', limit: 100 }], ['settleRefund', 'r1', 'wire 42']])
+    calls.length = 0
+    for (const [name, bad] of [
+      ['billing_resume_subscription', { ref: 's1', force: true }], ['billing_list_refunds', { status: 'paid' }], ['billing_list_refunds', { offset: 1 }], ['billing_list_refunds', { limit: 501 }],
+      ['billing_settle_refund', { id: 'r1' }], ['billing_settle_refund', { id: 'r1', note: '' }], ['billing_settle_refund', { id: 'r1', note: 'x', amount_cents: 1 }],
+    ] as const) {
+      expect(await refused(c, name, bad), `${name} ${JSON.stringify(bad)}`).toBe(true)
+    }
+    expect(calls).toEqual([])
   })
 
   it('plans take included usage, bill_base and product ids, and an edit of only one of them is not "nothing"', async () => {
@@ -149,6 +181,19 @@ describe('the CLI', () => {
     const r = await run(['billing', 'subscriptions', 'create', '--customer', 'c1', '--plan', 'hobby', ...flags])
     expect(r.exitCode).toBe(0)
     expect(cap.body).toEqual({ customer_id: 'c1', plan_id: 'hobby', ...sent })
+  })
+  it('resume, refunds ls and settle', async () => {
+    const resumed = mocks.mockPostCapture('/subscriptions/s1/resume', { subscription: SUB }, 200)
+    expect((await run(['billing', 'subscriptions', 'resume', 's1'])).exitCode).toBe(0)
+    expect(resumed.body).toEqual({})
+    mocks.mockGet('/refunds', { refunds: [REFUND] })
+    const listed = await run(['billing', 'refunds', 'ls', '--status', 'due'])
+    expect(listed.exitCode).toBe(0)
+    expect(listed.stdout).toContain('inv_1'); expect(listed.stdout).toContain('5.00 EUR')
+    expect((await run(['billing', 'refunds', 'ls', '--status', 'paid'])).exitCode).not.toBe(0)
+    const settled = mocks.mockPostCapture('/refunds/r1/settle', { refund: REFUND }, 200)
+    expect((await run(['billing', 'refunds', 'settle', 'r1', '--note', 'wire 42'])).exitCode).toBe(0)
+    expect(settled.body).toEqual({ note: 'wire 42' })
   })
   it('cancel --at-period-end', async () => {
     const cap = mocks.mockPostCapture('/subscriptions/s1/cancel', { subscription: SUB }, 200)

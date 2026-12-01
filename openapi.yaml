@@ -315,13 +315,12 @@ paths:
                 start_date:
                   type: string
                   format: date
-                  description: "Not in the future, in the organization's time zone (invoice-service numbering). Its day is the anchor; no past period is invoiced."
+                  description: "UTC date, not in the future. Its day is the anchor; no past period is invoiced."
       responses:
         "403": { description: "Missing billing.subscribe / billing.meter (a viewer, a read-only credential) — a service token may" }
         "201": { description: "Subscribed. `warning` is there when a first advance fee could not be invoiced (the first close bills it)." }
         "400": { description: "Malformed body, both anchor fields, bad_start_date, start_date_in_future, anchor_not_applicable" }
         "404": { description: customer_not_found, or no such plan }
-        "502": { description: "invoice_unavailable: the organization's time zone could not be read (anchored creates only)" }
         "409":
           description: |
             already_subscribed — the customer has a live subscription (incomplete,
@@ -386,6 +385,9 @@ paths:
         An invoice-collected subscription is first invoiced for its current period up to today (the fee by days, plus
         usage), after any ended period never closed. With `at_period_end` it stays active and the close that ends the
         period invoices it and cancels. A canceled subscription is skipped by a period close.
+        Cancelling at once needs `billing.subscription.manage` once the withdrawal window (14 days from `started_at`,
+        once per customer per 365) has passed; inside it no fee is charged for the days used and an advance fee is recorded
+        as a refund due (`GET /refunds`). Provider-collected subscriptions are not held to this.
       requestBody:
         content:
           application/json:
@@ -405,7 +407,58 @@ paths:
             `incomplete` attempt the provider never linked may be ended here (an
             abandoned or expired checkout — pass `reason: checkout_expired`).
             Also not_invoice_collected (at_period_end on a provider-collected one) and close_in_progress.
+        "429": { description: "too_many_changes: cancel at period end was changed too often this period" }
         "502": { description: "invoice_failed: the period could not be invoiced, so nothing was canceled" }
+
+  /subscriptions/{ref}/resume:
+    parameters:
+      - { name: ref, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [subscriptions]
+      summary: Undo cancel at period end
+      responses:
+        "200": { description: "The subscription (as it is, if it was not set to cancel)" }
+        "403": { description: Missing billing.subscribe }
+        "404": { description: No such subscription in this org }
+        "409": { description: "period_ended, already_canceled, managed_by_provider, not_invoice_collected, conflict" }
+        "429": { description: too_many_changes }
+
+  /refunds:
+    get:
+      tags: [subscriptions]
+      summary: Fees owed back after a withdrawal, newest first
+      description: "`billing.refund.read` (not for service tokens). billing refunds nothing itself."
+      parameters:
+        - { name: status, in: query, schema: { type: string, enum: [due, settled] } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 500 } }
+        - { name: offset, in: query, schema: { type: integer, minimum: 0 } }
+      responses:
+        "200":
+          description: "refunds: [{ id, subscription_id, customer_id, period_start, invoice_id, amount_cents, currency, reason, status, note, created_at, settled_at }], next_offset when paged"
+        "400": { description: "bad_status, bad_page" }
+        "403": { description: Missing billing.refund.read }
+
+  /refunds/{id}/settle:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [subscriptions]
+      summary: Record that a refund was paid back
+      description: "`billing.subscription.manage` (not for service tokens). Moves no money."
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [note]
+              properties:
+                note: { type: string, minLength: 1, maxLength: 1000 }
+      responses:
+        "200": { description: The settled refund }
+        "403": { description: Missing billing.subscription.manage }
+        "404": { description: No such refund in this org }
+        "409": { description: already_settled }
 
   /subscriptions/{ref}/plan:
     parameters:
@@ -742,7 +795,6 @@ components:
           allOf: [{ $ref: "#/components/schemas/Limits" }]
           description: What was set for this customer alone; `{}` when nothing was.
         billing_anchor_day: { type: [integer, "null"] }
-        time_zone: { type: [string, "null"], description: "The anchor's time zone; null when not anchored" }
         current_period_start: { type: integer }
         current_period_end: { type: integer }
         created_at: { type: integer }

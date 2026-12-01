@@ -55,6 +55,7 @@ describe('the tool set', () => {
       ['billing_list_subscription_invoices', 'read', 'billing.read'],
       ['billing_rate_subscription', 'read', 'billing.read'],
       ['billing_create_subscription', 'write', 'billing.subscribe'], ['billing_change_plan', 'write', 'billing.subscribe'], ['billing_cancel_subscription', 'write', 'billing.subscribe'],
+      ['billing_resume_subscription', 'write', 'billing.subscribe'], ['billing_list_refunds', 'read', 'billing.refund.read'], ['billing_settle_refund', 'write', 'billing.subscription.manage'],
       ['billing_attach_subscription_invoices', 'write', 'billing.invoice.attach'],
       ['billing_record_usage', 'write', 'billing.meter'],
       ['billing_create_metric', 'write', 'billing.configure'], ['billing_create_plan', 'write', 'billing.configure'], ['billing_update_plan', 'write', 'billing.configure'],
@@ -62,7 +63,7 @@ describe('the tool set', () => {
       ['billing_set_plan_limits', 'write', 'billing.configure'], ['billing_set_subscription_limits', 'write', 'billing.configure'],
       ['billing_close_periods', 'write', 'billing.close'],
     ])
-    expect(composeTools(tools)).toHaveLength(21)
+    expect(composeTools(tools)).toHaveLength(24)
     expect(() => composeTools(tools, billingTools())).toThrow(/duplicate/)
   })
   it('permission names are the ones billing-service registers, with the access it registers for them', async () => {
@@ -101,9 +102,9 @@ describe('the tool set', () => {
 })
 
 describe('through a real MCP client', () => {
-  it('lists the twenty-one tools; reads are hinted read-only, writes are not', async () => {
+  it('lists the twenty-four tools; reads are hinted read-only, writes are not', async () => {
     const t = (await (await session()).listTools()).tools
-    expect(t).toHaveLength(21)
+    expect(t).toHaveLength(24)
     expect(t.find((x) => x.name === 'billing_get_plan')!.annotations).toMatchObject({ readOnlyHint: true })
     for (const n of ['billing_create_subscription', 'billing_record_usage', 'billing_close_periods']) expect(t.find((x) => x.name === n)!.annotations, n).toMatchObject({ readOnlyHint: false })
     expect((t.find((x) => x.name === 'billing_create_subscription')!.inputSchema as { required?: string[] }).required).toEqual(['customer_id', 'plan_id'])
@@ -144,6 +145,7 @@ describe('through a real MCP client', () => {
     ['billing_list_plans', 'listPlansPage', 'plans', {}],
     ['billing_list_subscriptions', 'listSubscriptionsPage', 'subscriptions', { status: 'active' }],
     ['billing_list_usage', 'listUsagePage', 'usage', { subscription_id: 's1' }],
+    ['billing_list_refunds', 'listRefundsPage', 'refunds', { status: 'due' }],
   ] as const)('%s pages', (name, method, key, filter) => {
     const rows = Array.from({ length: 250 }, (_, i) => ({ id: `r${i}` }))
     const asked: Array<Record<string, unknown>> = []

@@ -67,6 +67,9 @@ under `/api`.
 | `PATCH` | `/subscriptions/:ref` | `billing.configure` — set `limits_override`, a deal with one customer |
 | `POST` | `/subscriptions/:ref/cancel` | `billing.subscribe` — cancel now (invoicing the current period up to today) or `at_period_end` (a provider-linked one ends at the provider) |
 | `PUT` | `/subscriptions/:ref/provider` | a payment provider's **service token only**, no permission names it; idempotent |
+| `POST` | `/subscriptions/:ref/resume` | `billing.subscribe` — undo cancel at period end |
+| `GET` | `/refunds` | `billing.refund.read` — fees owed back (`?status=due\|settled`, paged) |
+| `POST` | `/refunds/:id/settle` | `billing.subscription.manage` — `{ note }`: it was paid back |
 | `GET` | `/subscriptions/:ref/rating` | `billing.read` — rate the period (`?period`): base + usage, no invoice |
 | `GET` | `/usage` | `billing.read` — list usage (`?subscription`, `?period`) |
 | `POST` | `/usage` | `billing.meter` — record a usage event (idempotent by `transaction_id`) |
@@ -95,10 +98,11 @@ subscription started: Jan 31 → Feb 28 → Mar 31.
 
 ## Anchors, included usage, advance fees, cancel (1.4.0)
 
+**All times are UTC** (a UI converts for the viewer).
+
 **Anchor.** `POST /subscriptions` takes `billing_anchor_day` (1-31) or `start_date` (`YYYY-MM-DD`, its day is the anchor, not
-in the future); not for provider collection. Periods run from local midnight of one anchor day to the next, in the
-organization's time zone (invoice-service numbering `time_zone`, UTC if unset); a day the month lacks clamps and the anchor
-does not drift. With an anchor day other than today the first period is short and its fee is prorated by days over the full
+in the future); not for provider collection. Periods run from one anchor day to the next; a day the month lacks clamps and the
+anchor does not drift. With an anchor day other than today the first period is short and its fee is prorated by days over the full
 anchor period containing it, rounded half up once. With a past `start_date` the current period is the one containing now;
 nothing earlier is created or invoiced, and those months (and up to 60 before the start date) take attached invoices. Without
 either field periods run as before. A plan change keeps the anchor.
@@ -116,7 +120,22 @@ fee together. Default `arrears`.
 
 **Cancel.** `{ "at_period_end": true }`: stays active, and the close that ends the period invoices it (overage only on an
 advance plan) and cancels. Without it an invoice-collected subscription is invoiced up to today (days used, the day of the
-cancel included, plus usage) and ended; `502 invoice_failed` leaves it as it was. A fee already invoiced is not credited.
+cancel included, plus usage) and ended; `502 invoice_failed` leaves it as it was.
+
+**Who may cancel, and what is owed back** (invoice collection).
+
+- At period end: `billing.subscribe`, any time. `POST /subscriptions/:id/resume` undoes it before the period ends. A caller
+  without `billing.subscription.manage` may change it `BILLING_CANCEL_TOGGLES_PER_PERIOD` (3) times a period, then
+  `429 too_many_changes`.
+- At once: `billing.subscribe` only up to day `BILLING_SELF_CANCEL_DAYS` (14) after `started_at`, counted in calendar days;
+  later `billing.subscription.manage` (`403`).
+- Up to day `BILLING_REFUND_DAYS` (14) an immediate cancel charges **no fee for the days used** (usage above the included
+  still is) and records the fee invoiced in advance for the current period as a **refund due** (`RefundDue`). billing refunds
+  and credits nothing itself: `GET /refunds?status=due|settled` (`billing.refund.read`), then
+  `POST /refunds/:id/settle { note }` (`billing.subscription.manage`). Later nothing is credited.
+- Once used (a refund, or a member's own cancel, of a plan with a fee), a customer's subscriptions started within
+  `BILLING_WITHDRAWAL_COOLDOWN_DAYS` (365) have no window: admin-only, nothing waived or refundable.
+- A provider-collected subscription nobody charges yet (an abandoned checkout) is held to none of this.
 
 **Plan codes** (new ones): `^[a-z0-9][a-z0-9_-]{1,39}$`, and not shaped like a short id.
 
@@ -237,6 +256,8 @@ the same person's session, read-only token and agent get different answers.
 | `billing.meter` | member | write | recording usage |
 | `billing.configure` | admin | write | the price list: creating, changing and archiving metrics and plans, and their limits (a plan's, a customer's override) |
 | `billing.close` | admin | write | closing periods into invoices |
+| `billing.subscription.manage` | admin | write | cancelling past the withdrawal window, unlimited cancel-at-period-end changes, settling a refund |
+| `billing.refund.read` | admin | read | listing refunds due |
 | `billing.invoice.attach` | admin | write | attaching an invoice issued elsewhere to a period (not for service tokens) |
 
 A read-only credential (a read-only API token, an agent or key with read access) can read and never write.
@@ -269,6 +290,10 @@ travels past this service. Needs `@baseworks/invoice` 0.3.0 / invoice-service 0.
 | `BILLING_SERVICE_CLIENT_ID` | the name it registers as; default `billing` |
 | `BILLING_SERVICE_CLIENT_SECRET` | its secret at auth-service (`AUTH_SERVICE_CLIENTS`); without it the service cannot register and everybody is refused |
 | `BILLING_PERMISSION_CACHE_SECONDS` | how long a permission answer is kept; default 15 |
+| `BILLING_SELF_CANCEL_DAYS` | days after the start a member may cancel at once; default 14, 0 never |
+| `BILLING_REFUND_DAYS` | days after the start an immediate cancel waives the fee and records a refund; default 14, 0 never |
+| `BILLING_WITHDRAWAL_COOLDOWN_DAYS` | how long before a customer has that again; default 365, 0 none |
+| `BILLING_CANCEL_TOGGLES_PER_PERIOD` | non-admin changes of cancel-at-period-end per period; default 3 |
 | `APP_PUBLIC_URL` | the origin it tells org-service it lives at (optional) |
 | `KV_CACHE_URL` / `BILLING_KV_BINDING` | optional `redis://…` cache for the period-close lock — absent, close still runs (marker idempotency holds), just without the extra guard |
 | `JWT_SECRET` | only in a realm still on the shared secret |
@@ -289,7 +314,7 @@ invoice-service 0.3.0 (the period close sends it snake_case).
 `billing_list_plans`, `billing_get_plan`, `billing_list_subscriptions`, `billing_get_subscription`, `billing_list_usage`,
 `billing_list_subscription_invoices`, `billing_attach_subscription_invoices`,
 `billing_rate_subscription`, `billing_create_subscription`, `billing_change_plan`, `billing_cancel_subscription`,
-`billing_record_usage`, `billing_create_metric`, `billing_create_plan`, `billing_update_plan`, `billing_archive_metric`, `billing_archive_plan`, `billing_set_plan_limits`, `billing_set_subscription_limits`, `billing_close_periods`). See
+`billing_resume_subscription`, `billing_list_refunds`, `billing_settle_refund`, `billing_record_usage`, `billing_create_metric`, `billing_create_plan`, `billing_update_plan`, `billing_archive_metric`, `billing_archive_plan`, `billing_set_plan_limits`, `billing_set_subscription_limits`, `billing_close_periods`). See
 the [client README](./clients/ts/README.md). mcp-service has not composed them yet.
 
 ## Tests

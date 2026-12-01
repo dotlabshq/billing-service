@@ -1,5 +1,5 @@
 import { defineProjection, type PolicyDef } from '@baseworks/foldbase'
-import { MetricEvents, PlanEvents, SubscriptionEvents, UsageEvents, CloseEvents, FeeEvents, AttachmentEvents } from './events.js'
+import { MetricEvents, PlanEvents, SubscriptionEvents, UsageEvents, CloseEvents, FeeEvents, AttachmentEvents, RefundEvents } from './events.js'
 
 /**
  * Read models registered on boot (idempotent). Projection names have NO `read_`
@@ -68,7 +68,6 @@ export const readSubscriptions = defineProjection('subscriptions', SubscriptionE
     current_period_end: e.current_period_end,
     started_at: e.started_at,
     billing_anchor_day: e.billing_anchor_day!,
-    time_zone: e.time_zone!,
     short_id: e.short_id,
     created_at: e.at,
   })),
@@ -76,7 +75,7 @@ export const readSubscriptions = defineProjection('subscriptions', SubscriptionE
     current_period_start: e.current_period_start,
     current_period_end: e.current_period_end,
   })),
-  SubscriptionCanceled: on.SubscriptionCanceled.upsert((e) => ({ status: 'canceled', ended_reason: e.reason })),
+  SubscriptionCanceled: on.SubscriptionCanceled.upsert((e) => ({ status: 'canceled', ended_reason: e.reason, withdrawn_at: e.withdrawn_at! })),
   SubscriptionProviderLinked: on.SubscriptionProviderLinked.upsert((e) => ({
     provider: e.provider,
     provider_ref: e.provider_ref,
@@ -92,6 +91,8 @@ export const readSubscriptions = defineProjection('subscriptions', SubscriptionE
   SubscriptionCancelAtPeriodEndSet: on.SubscriptionCancelAtPeriodEndSet.upsert((e) => ({
     cancel_at_period_end: e.cancel_at_period_end,
     cancel_reason: e.reason!,
+    toggle_period: e.toggle_period!,
+    toggle_count: e.toggle_count!,
   })),
 }))
 
@@ -139,6 +140,22 @@ export const readFees = defineProjection('fees', FeeEvents, (on) => ({
   })),
 }))
 
+// Fees owed back. `status` goes due → settled; settling is the only change.
+export const readRefunds = defineProjection('refunds', RefundEvents, (on) => ({
+  RefundDue: on.RefundDue.upsert((e) => ({
+    subscription_id: e.subscription_id,
+    customer_id: e.customer_id,
+    period: e.period,
+    invoice_id: e.invoice_id,
+    amount_cents: e.amount_cents,
+    currency: e.currency,
+    reason: e.reason,
+    status: 'due',
+    created_at: e.at,
+  })),
+  RefundSettled: on.RefundSettled.upsert((e) => ({ status: 'settled', note: e.note, settled_at: e.at })),
+}))
+
 // Invoices issued elsewhere, attached to a period. Row keyed by the attach stream id: one per subscription-period.
 export const readAttachments = defineProjection('attachments', AttachmentEvents, (on) => ({
   PeriodInvoiceAttached: on.PeriodInvoiceAttached.upsert((e) => ({
@@ -152,7 +169,7 @@ export const readAttachments = defineProjection('attachments', AttachmentEvents,
   })),
 }))
 
-export const PROJECTIONS = [readMetrics, readPlans, readSubscriptions, readUsage, readCloses, readFees, readAttachments] as const
+export const PROJECTIONS = [readMetrics, readPlans, readSubscriptions, readUsage, readCloses, readFees, readRefunds, readAttachments] as const
 
 export const POLICIES: PolicyDef[] = [
   { name: 'metrics', role: 'admin' },
@@ -161,5 +178,6 @@ export const POLICIES: PolicyDef[] = [
   { name: 'usage', role: 'admin' },
   { name: 'closes', role: 'admin' },
   { name: 'fees', role: 'admin' },
+  { name: 'refunds', role: 'admin' },
   { name: 'attachments', role: 'admin' },
 ]

@@ -6,6 +6,7 @@ import type { FoldBase } from '@baseworks/foldbase'
 import { PROJECTIONS, POLICIES } from '@baseworks/billing/projections'
 import { billingRouter } from './routes/billing.js'
 import { orgAccess, type OrgAccess } from './lib/org.js'
+import { DEFAULT_POLICY, type CancelPolicy } from './lib/policy.js'
 import { StoreError, createStore } from './store.js'
 
 // Read once: the release is a build-time fact, and re-reading it per request
@@ -35,6 +36,8 @@ export interface AppDeps {
   kv?: Redis | null
   /** What org-service says a caller may do here; built from `orgBaseUrl` unless a test hands one in. */
   org?: OrgAccess
+  /** The operator's cancel rules; the defaults when absent. */
+  policy?: CancelPolicy
 }
 
 /** billing-service = the usage-based billing product core (metrics, plans,
@@ -51,7 +54,7 @@ const onError = (err: Error, c: Context) => {
 /** billing-service = the usage-based billing product core (metrics, plans,
  *  subscriptions, usage, period-close). */
 export function createApp(fb: FoldBase, deps: AppDeps): Hono {
-  const store = createStore(fb)
+  const store = createStore(fb, deps.policy ?? DEFAULT_POLICY)
   const org = deps.org ?? orgAccess(deps.orgBaseUrl)
   const app = new Hono()
   app.get('/healthz', (c) => c.json({ ok: true, service: 'billing-service' }))

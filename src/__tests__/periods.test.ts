@@ -63,21 +63,14 @@ const total = (i: number) => money(i).reduce((a, b) => a + b, 0)
 
 describe('anchor arithmetic', () => {
   it('31 clamps through February and comes back', () => {
-    const a = { day: 31, time_zone: 'UTC' }
+    const a = 31
     let t = day('2027-01-31')
     const seen = [1, 2, 3, 4].map(() => (t = nextBoundary(a, t)))
     expect(seen).toEqual(['2027-02-28', '2027-03-31', '2027-04-30', '2027-05-31'].map(day))
     expect(nextBoundary(a, day('2028-01-31'))).toBe(day('2028-02-29'))
+    expect(nextBoundary(1, ms('2027-01-20T23:59:59Z'))).toBe(day('2027-02-01'))
     expect(previousBoundary(a, day('2027-03-30'))).toBe(day('2027-02-28'))
     expect(previousBoundary(a, day('2027-03-31'))).toBe(day('2027-03-31'))
-  })
-
-  it('boundaries are local midnight, across a DST change too', () => {
-    const berlin = { day: 1, time_zone: 'Europe/Berlin' }
-    expect(nextBoundary(berlin, day('2027-03-15'))).toBe(ms('2027-03-31T22:00:00Z'))
-    expect(nextBoundary(berlin, ms('2027-03-31T22:00:00Z'))).toBe(ms('2027-04-30T22:00:00Z'))
-    expect(previousBoundary(berlin, day('2027-03-15'))).toBe(ms('2027-02-28T23:00:00Z'))
-    expect(nextBoundary({ day: 1, time_zone: 'Europe/Istanbul' }, day('2027-01-20'))).toBe(ms('2027-01-31T21:00:00Z'))
   })
 
   it('without an anchor a month is added at the same time of day and clamps; one already drifted stays on its day', () => {
@@ -86,8 +79,8 @@ describe('anchor arithmetic', () => {
     expect([feb, mar]).toEqual([ms('2027-02-28T09:30:00Z'), ms('2027-03-31T09:30:00Z')])
     expect(addMonth(ms('2027-03-03T09:30:00Z'), 31)).toBe(ms('2027-04-03T09:30:00Z'))
     // going back from a first period that did not start on its anchor
-    expect(boundaryBeforeDate({ day: 1, time_zone: 'UTC' }, ms('2027-01-20T12:00:00Z'))).toBe(day('2027-01-01'))
-    expect(boundaryBeforeDate({ day: 31, time_zone: 'UTC' }, day('2027-03-31'))).toBe(day('2027-02-28'))
+    expect(boundaryBeforeDate(1, ms('2027-01-20T12:00:00Z'))).toBe(day('2027-01-01'))
+    expect(boundaryBeforeDate(31, day('2027-03-31'))).toBe(day('2027-02-28'))
   })
 })
 
@@ -96,7 +89,8 @@ describe('subscriptions and their periods', () => {
     at('2027-01-31T12:00:00Z')
     await plan('std')
     const s = await subscribe('std', { billing_anchor_day: 31 })
-    expect(s).toMatchObject({ billing_anchor_day: 31, time_zone: 'UTC', current_period_start: ms('2027-01-31T12:00:00Z'), current_period_end: day('2027-02-28') })
+    expect(s).toMatchObject({ billing_anchor_day: 31, current_period_start: ms('2027-01-31T12:00:00Z'), current_period_end: day('2027-02-28') })
+    expect(s).not.toHaveProperty('time_zone')
     expect((await rate(s.id)).proration).toBeNull() // the anchor is today: a full first period
     for (const [now, start, end] of [['2027-02-28', '2027-02-28', '2027-03-31'], ['2027-03-31', '2027-03-31', '2027-04-30']] as const) {
       at(`${now}T01:00:00Z`)
@@ -109,7 +103,7 @@ describe('subscriptions and their periods', () => {
     at('2027-01-31T12:00:00Z')
     await plan('std')
     const s = await subscribe('std')
-    expect(s).toMatchObject({ billing_anchor_day: null, time_zone: null, current_period_end: ms('2027-02-28T12:00:00Z') })
+    expect(s).toMatchObject({ billing_anchor_day: null, current_period_end: ms('2027-02-28T12:00:00Z') })
     at('2027-02-28T13:00:00Z')
     await close(s.id)
     expect((await getSub(s.id)).current_period_end).toBe(ms('2027-03-31T12:00:00Z'))
@@ -147,13 +141,15 @@ describe('subscriptions and their periods', () => {
     expect(await rate(s.id)).toMatchObject({ proration: { days: 15, of_days: 30 }, base_amount_cents: 501 })
   })
 
-  it('counts in the organization\'s time zone, as invoice-service numbers it; a plan change keeps the anchor', async () => {
+  it('is UTC whatever invoice-service numbers in, and asks it nothing; a plan change keeps the anchor', async () => {
     at('2027-01-31T22:30:00Z') // already Feb 1 in Istanbul
     invoiceService.numbering = { time_zone: 'Europe/Istanbul' }
+    invoiceService.down = true
     await plan('std'); await plan('big', { base_amount_cents: 9000 })
     const s = await subscribe('std', { billing_anchor_day: 1 })
-    expect(s).toMatchObject({ time_zone: 'Europe/Istanbul', current_period_end: ms('2027-02-28T21:00:00Z') })
-    expect((await rate(s.id)).proration).toBeNull()
+    expect(s).toMatchObject({ current_period_end: day('2027-02-01') })
+    expect((await rate(s.id)).proration).toEqual({ days: 1, of_days: 31 })
+    expect(restoreOrg.calls.invoices).toEqual([])
     const moved = (await json(await app.post(`/api/subscriptions/${s.id}/plan`, { plan_id: 'big' }))).subscription
     expect(moved).toMatchObject({ billing_anchor_day: 1, current_period_end: s.current_period_end })
   })
@@ -170,14 +166,6 @@ describe('subscriptions and their periods', () => {
     expect((await json(await app.get('/api/subscriptions'))).subscriptions).toEqual([])
   })
 
-  it('with invoice-service down an anchored subscription is not guessed at; one without needs nothing from it', async () => {
-    await plan('std')
-    invoiceService.down = true
-    const res = await app.post('/api/subscriptions', { customer_id: 'cus_1', plan_id: 'std', billing_anchor_day: 1 })
-    expect(res.status).toBe(502)
-    expect((await json(res)).error).toBe('invoice_unavailable')
-    await subscribe('std')
-  })
 })
 
 // ── attached invoices and anchors ────────────────────────────────────────────
@@ -235,12 +223,11 @@ describe('a start date and attached invoices', () => {
     expect(await attached(s.id, 'first', '2027-01-20')).toEqual([ms('2027-01-20T12:00:00Z'), day('2027-02-01')])
   })
 
-  it('dates are read in the organization\'s time zone', async () => {
-    invoiceService.numbering = { time_zone: 'Europe/Istanbul' }
+  it('a start date is its UTC midnight', async () => {
     await plan('std')
     const s = await subscribe('std', { start_date: '2026-12-01' })
-    expect(s.started_at).toBe(ms('2026-11-30T21:00:00Z'))
-    expect(await attached(s.id, 'dec', '2026-12-31')).toEqual([ms('2026-11-30T21:00:00Z'), ms('2026-12-31T21:00:00Z')])
+    expect(s.started_at).toBe(day('2026-12-01'))
+    expect(await attached(s.id, 'dec', '2026-12-31')).toEqual([day('2026-12-01'), day('2027-01-01')])
   })
 
   it('lists the first advance fee as `fee`; a period whose fee billing invoiced takes no attachment', async () => {
@@ -486,6 +473,7 @@ describe('product_id', () => {
     await plan('std', { product_id: 'prod_plan', charges: [{ metric_code: 'compute', unit_amount_cents: 2, product_id: 'prod_compute' }] })
     const s = await subscribe('std')
     await use(s.id, 'compute', 5, 'a')
+    at('2027-02-04T12:00:00Z') // past the withdrawal window
     await cancel(s.id)
     expect(lines(0).map((l) => l['product_id'])).toEqual(['prod_plan', 'prod_compute'])
   })
@@ -506,12 +494,13 @@ describe('canceling an invoice-collected subscription', () => {
   it('now: the current period is invoiced up to the cancel, by days', async () => {
     await metric('compute')
     await plan('std', { base_amount_cents: 3100, charges: [{ metric_code: 'compute', unit_amount_cents: 2 }] })
+    at('2027-01-01T12:00:00Z')
     const s = await subscribe('std', { billing_anchor_day: 1 })
     await use(s.id, 'compute', 5, 'a')
-    at('2027-01-24T08:00:00Z') // Jan 20–24 = 5 of 31 days
+    at('2027-01-20T08:00:00Z') // Jan 1–20 = 20 of 31 days
     expect((await cancel(s.id, { reason: 'bye' })).status).toBe(200)
-    expect(money(0)).toEqual([500, 10])
-    expect(await invoices(s.id)).toMatchObject([{ kind: 'close', total_cents: 510, period_end: ms('2027-01-24T08:00:00Z') }])
+    expect(money(0)).toEqual([2000, 10])
+    expect(await invoices(s.id)).toMatchObject([{ kind: 'close', total_cents: 2010, period_end: ms('2027-01-20T08:00:00Z') }])
     expect(await getSub(s.id)).toMatchObject({ status: 'canceled', ended_reason: 'bye' })
     expect((await cancel(s.id)).status).toBe(409)
     expect(invoicesRaised).toHaveLength(1)
@@ -520,6 +509,7 @@ describe('canceling an invoice-collected subscription', () => {
   it('with invoice-service down nothing is canceled, so it can be asked again', async () => {
     await plan('std')
     const s = await subscribe('std')
+    at('2027-02-04T12:00:00Z')
     invoiceService.down = true
     const res = await cancel(s.id)
     expect(res.status).toBe(502)
@@ -543,9 +533,9 @@ describe('canceling an invoice-collected subscription', () => {
   it('without an anchor: the days used out of the period\'s days, counting the day of the cancel', async () => {
     await plan('std', { base_amount_cents: 3100 })
     const s = await subscribe('std') // Jan 20 → Feb 20, 31 days
-    at('2027-01-29T23:00:00Z')
+    at('2027-02-05T23:00:00Z')
     await cancel(s.id)
-    expect(lines(0)).toEqual([{ description: 'std base fee (10/31 days)', quantity: 1, unit_price_cents: 1000 }])
+    expect(lines(0)).toEqual([{ description: 'std base fee (17/31 days)', quantity: 1, unit_price_cents: 1700 }])
   })
 
   it('periods that ended and were never closed are invoiced whole first', async () => {
@@ -638,7 +628,7 @@ describe('events from before 1.3.0', () => {
 
     // an existing code that today's rule would refuse still works
     expect((await json(await app.get('/api/plans/p-old'))).plan).toMatchObject({ code: 'Old Plan', included_usage_cents: 0, bill_base: 'arrears', product_id: null })
-    expect(await getSub('s-old')).toMatchObject({ billing_anchor_day: null, time_zone: null, cancel_at_period_end: false })
+    expect(await getSub('s-old')).toMatchObject({ billing_anchor_day: null, cancel_at_period_end: false })
     // a close that recorded no end shows the one it had then (setMonth: Oct 31 → Dec 1)
     expect(await invoices('s-old')).toEqual([{ period_start: earlier, period_end: ms('2026-12-01T10:00:00Z'), invoice_id: 'inv_old', total_cents: 1000, currency: 'EUR', kind: 'close' }])
     expect(await rate('s-old')).toMatchObject({ base_amount_cents: 1000, total_cents: 1000, proration: null })

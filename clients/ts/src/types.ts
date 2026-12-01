@@ -1,5 +1,5 @@
-import type { Aggregation, Interval, SubscriptionStatus, Collection, BillBase } from './events.js'
-export type { Aggregation, Interval, SubscriptionStatus, Collection, BillBase } from './events.js'
+import type { Aggregation, Interval, SubscriptionStatus, Collection, BillBase, RefundReason } from './events.js'
+export type { Aggregation, Interval, SubscriptionStatus, Collection, BillBase, RefundReason } from './events.js'
 
 // ── read-model rows (snake_case) ──────────────────────────────────────────────
 
@@ -226,9 +226,13 @@ export interface SubscriptionRow {
   limits_override: string | null
   /** NULL when the subscription is not anchored. */
   billing_anchor_day: number | null
-  time_zone: string | null
   /** The reason given with a cancel at period end. */
   cancel_reason: string | null
+  /** The changes of "cancel at period end" counted in the period starting at `toggle_period`. */
+  toggle_period: number | null
+  toggle_count: number | null
+  /** When this subscription's cancel used the customer's withdrawal right. */
+  withdrawn_at: number | null
   current_period_start: number
   current_period_end: number
   started_at: number
@@ -258,10 +262,8 @@ export interface SubscriptionDto {
   limits: Limits
   /** What was set for this customer alone; `{}` when nothing was. */
   limits_override: Limits
-  /** The day of the month its periods start on (1-31), when created with one; a shorter month clamps to its last day. */
+  /** The day of the month its periods start on (1-31, UTC), when created with one; a shorter month clamps to its last day. */
   billing_anchor_day: number | null
-  /** The time zone the anchor is counted in; null when the subscription is not anchored. */
-  time_zone: string | null
   current_period_start: number
   current_period_end: number
   started_at: number
@@ -316,7 +318,7 @@ export interface CreateSubscriptionInput {
    */
   billing_anchor_day?: number
   /**
-   * `YYYY-MM-DD` in the organization's time zone, not in the future; its day is the anchor. With a past date the current
+   * `YYYY-MM-DD` (UTC), not in the future; its day is the anchor. With a past date the current
    * period is the anchor period containing now, and no earlier period is invoiced.
    */
   start_date?: string
@@ -567,6 +569,46 @@ export interface AttachInvoiceInput {
 export interface CancelSubscriptionOptions {
   /** Keep it active until the current period ends; the close then invoices that period and ends it. Invoice collection only. */
   at_period_end?: boolean
+}
+
+export type RefundStatus = 'due' | 'settled'
+
+/** A fee invoiced in advance and withdrawn from, to be paid back by a person. */
+export interface Refund {
+  id: string
+  subscription_id: string
+  customer_id: string
+  /** The period the fee was for. */
+  period_start: number
+  /** The invoice that charged it (it may carry other lines too: `amount_cents` is the fee alone). */
+  invoice_id: string
+  amount_cents: number
+  currency: string
+  reason: RefundReason
+  status: RefundStatus
+  /** What whoever settled it wrote. */
+  note: string | null
+  created_at: number
+  settled_at: number | null
+}
+
+export interface RefundRow {
+  id: string
+  subscription_id: string
+  customer_id: string
+  period: number
+  invoice_id: string
+  amount_cents: number
+  currency: string
+  reason: RefundReason
+  status: RefundStatus
+  note: string | null
+  created_at: number
+  settled_at: number | null
+}
+
+export interface ListRefundsOptions extends PageOptions {
+  status?: RefundStatus
 }
 
 /** What a create answers: the subscription, and `warning` when a first advance fee could not be invoiced. */

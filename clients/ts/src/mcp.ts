@@ -177,7 +177,7 @@ export function billingTools(): McpTool<BillingMcpClients>[] {
         'Puts a customer on a plan and returns the subscription. WRITES. A customer has at most one live subscription: a second is refused with `already_subscribed` (change its plan instead). ' +
         'The customer must exist (an unknown one is `customer_not_found`) and so must the plan (`plan_not_found`). By default the money is collected by an invoice at period close and the subscription is active at once; ' +
         'with `collection: "provider"` a payment provider collects, and a paid plan waits (`incomplete`) until the provider reports the first payment. ' +
-        'Periods are calendar months from today unless you give `billing_anchor_day` or `start_date` (not both; invoice collection only). With an anchor other than today the first period is short and its fee prorated by days. ' +
+        'Periods are calendar months from today unless you give `billing_anchor_day` or `start_date` (not both; invoice collection only). Anchors and dates are UTC. With an anchor other than today the first period is short and its fee prorated by days. ' +
         'A past `start_date` invoices no past period (months before the current one can still have invoices attached). ' +
         'On a plan with `bill_base: "advance"` the first fee is invoiced NOW and cannot be undone, only voided: confirm with the user. If that invoice fails, `warning` says so and the first close bills it.',
       input: z.object({
@@ -185,7 +185,7 @@ export function billingTools(): McpTool<BillingMcpClients>[] {
         plan_id: plan_ref,
         collection: z.enum(['invoice', 'provider']).optional().describe('Who collects: invoice (default) or provider.'),
         billing_anchor_day: z.number().int().min(1).max(31).optional().describe('The day of the month periods start on; a shorter month uses its last day.'),
-        start_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe('When the subscription began, YYYY-MM-DD in the organization\'s time zone, not in the future; its day is the anchor.'),
+        start_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe('When the subscription began, YYYY-MM-DD (UTC), not in the future; its day is the anchor.'),
       }),
       access: 'write',
       permission: 'billing.subscribe',
@@ -214,8 +214,9 @@ export function billingTools(): McpTool<BillingMcpClients>[] {
       title: 'Cancel a subscription',
       description:
         'Ends a subscription and returns it. WRITES, and it cannot be undone: the customer would have to be subscribed again. Ask the user to confirm first. ' +
-        'Without `at_period_end` it ends NOW: an invoice-collected one first has its current period invoiced up to today (the fee by days, plus usage); if that invoice fails (`invoice_failed`) nothing is canceled. A fee already invoiced in advance is not credited. ' +
-        'With `at_period_end: true` it stays active until the period ends, and the close then invoices it and ends it (`not_invoice_collected` for a provider-collected one). ' +
+        'Without `at_period_end` it ends NOW: an invoice-collected one first has its current period invoiced up to today (the fee by days, plus usage); if that invoice fails (`invoice_failed`) nothing is canceled. ' +
+        'In the withdrawal window (14 days from the start by default, once per customer per year) no fee is charged for the days used and a fee invoiced in advance is recorded as a refund due (billing refunds nothing itself); outside it nothing is credited, and only an administrator (`billing.subscription.manage`) may cancel at once: others get `forbidden`. ' +
+        'With `at_period_end: true` it stays active until the period ends, and the close then invoices it and ends it (`not_invoice_collected` for a provider-collected one); billing_resume_subscription undoes that, and both changes are limited per period (`too_many_changes`). ' +
         'Give a `reason`, kept on the record. A subscription a payment provider collects is refused with `managed_by_provider` (it ends at the provider); an ended one with `already_canceled`.',
       input: z.object({
         ref: REF,
@@ -227,6 +228,48 @@ export function billingTools(): McpTool<BillingMcpClients>[] {
       run: async (ctx: { clients: BillingMcpClients }, a: { ref: string; reason?: string; at_period_end?: boolean }) => ({
         subscription: await ctx.clients.billing.cancelSubscription(a.ref, a.reason, a.at_period_end ? { at_period_end: true } : {}),
       }),
+    }),
+
+    defineTool({
+      name: 'billing_resume_subscription',
+      title: 'Undo a cancel at period end',
+      description:
+        'Takes back "cancel at period end" so the subscription goes on, and returns it. WRITES. Only before the period ends (`period_ended`); a canceled one cannot be brought back (`already_canceled`). ' +
+        'Setting and undoing are limited per period (3 by default), then `too_many_changes` until the next one; an administrator is not limited. One that was not set to cancel is returned as it is.',
+      input: z.object({ ref: REF }),
+      access: 'write',
+      permission: 'billing.subscribe',
+      run: async (ctx: { clients: BillingMcpClients }, a: { ref: string }) => ({ subscription: await ctx.clients.billing.resumeSubscription(a.ref) }),
+    }),
+
+    defineTool({
+      name: 'billing_list_refunds',
+      title: 'List refunds due',
+      description:
+        'Lists the fees owed back to customers who withdrew, newest first: `subscription_id`, `customer_id`, `invoice_id` (the invoice that charged the fee), `amount_cents`, `currency`, `reason` (`withdrawal`), `status` (`due` or `settled`), `note` and `settled_at`. ' +
+        'billing refunds nothing: a person does, outside it, then settles the record. Money is integer cents. Returns `{ refunds, next }`. ' + `${PAGED} Read only.`,
+      input: z.object(withPaging(z, { status: z.enum(['due', 'settled']).optional().describe('Only the ones still owed (due) or paid back (settled).') })),
+      access: 'read',
+      permission: 'billing.refund.read',
+      run: async (ctx: { clients: BillingMcpClients }, a: { status?: 'due' | 'settled' } & PageArgs) => {
+        const r = await ctx.clients.billing.listRefundsPage({ ...(a.status ? { status: a.status } : {}), ...pageOf(a) })
+        return { refunds: r.refunds, next: nextOf(r.next_offset) }
+      },
+    }),
+
+    defineTool({
+      name: 'billing_settle_refund',
+      title: 'Mark a refund as paid back',
+      description:
+        'Records that a refund due has been paid back, with a note saying how, and returns it. WRITES and cannot be undone: it moves NO money, so only do it after the user says the refund was made, and ask them to confirm. ' +
+        'Refused with `already_settled` if it was, `not_found` if there is no such refund.',
+      input: z.object({
+        id: z.string().min(1).describe('The refund\'s id (see billing_list_refunds).'),
+        note: z.string().min(1).max(1000).describe('How and when it was paid back, e.g. a bank reference.'),
+      }),
+      access: 'write',
+      permission: 'billing.subscription.manage',
+      run: async (ctx: { clients: BillingMcpClients }, a: { id: string; note: string }) => ({ refund: await ctx.clients.billing.settleRefund(a.id, a.note) }),
     }),
 
     defineTool({

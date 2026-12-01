@@ -201,7 +201,7 @@ type SubRow = {
   id: string; short_id: string; customer_name: string | null; customer_id: string; plan_code: string; status: string; currency: string
   current_period_start: number; current_period_end: number
   collection?: string; provider?: string | null; provider_ref?: string | null; cancel_at_period_end?: boolean; ended_reason?: string | null
-  billing_anchor_day?: number | null; time_zone?: string | null
+  billing_anchor_day?: number | null
 }
 type SubInvoiceRow = { period_start: number; period_end: number; invoice_id: string; total_cents: number; currency: string; kind: string; number_text?: string | null; payment_status?: string; invoice_unavailable?: boolean }
 function subscriptionsCommand(http: ApiClient, cli: string): Command {
@@ -239,8 +239,8 @@ function subscriptionsCommand(http: ApiClient, cli: string): Command {
     .requiredOption('--customer <ref>', 'Customer id / short_id / external_id')
     .requiredOption('--plan <ref>', 'Plan id / short_id / code')
     .option('--collection <who>', 'invoice (default) — billed at period close · provider — a payment provider collects; a paid plan waits, incomplete, for checkout')
-    .option('--anchor-day <day>', 'Day of the month periods start on, 1-31 (invoice collection)')
-    .option('--start-date <date>', 'YYYY-MM-DD the subscription began, not in the future; its day is the anchor. No past period is invoiced')
+    .option('--anchor-day <day>', 'Day of the month periods start on, 1-31, UTC (invoice collection)')
+    .option('--start-date <date>', 'YYYY-MM-DD (UTC) the subscription began, not in the future; its day is the anchor. No past period is invoiced')
     .action(async (o: { customer: string; plan: string; collection?: string; anchorDay?: string; startDate?: string }) => {
       if (o.collection && o.collection !== 'invoice' && o.collection !== 'provider') fatal('--collection is invoice or provider')
       if (o.anchorDay !== undefined && o.startDate !== undefined) fatal('give --anchor-day or --start-date, not both')
@@ -270,7 +270,7 @@ function subscriptionsCommand(http: ApiClient, cli: string): Command {
         ['status', s.cancel_at_period_end ? `${s.status} — ends at period end` : s.ended_reason ? `${s.status} (${s.ended_reason})` : s.status],
         ['collected by', s.provider ? `${s.provider} ${s.provider_ref ?? ''}`.trim() : s.collection ?? 'invoice'],
         ['period', `${fmtDate(s.current_period_start)} → ${fmtDate(s.current_period_end)}`],
-        ['anchor', s.billing_anchor_day ? `day ${s.billing_anchor_day} (${s.time_zone})` : '—'], ['full_id', s.id],
+        ['anchor', s.billing_anchor_day ? `day ${s.billing_anchor_day} (UTC)` : '—'], ['full_id', s.id],
       ]), 'id')
     }))
   cmd.addCommand(new Command('cancel').argument('<ref>').description('Cancel a subscription now (invoicing the current period up to today) or --at-period-end').option('--reason <reason>')
@@ -278,6 +278,11 @@ function subscriptionsCommand(http: ApiClient, cli: string): Command {
     .action(async (ref: string, o: { reason?: string; atPeriodEnd?: boolean }) => {
       const res = await http.post<{ subscription: SubRow }>(`/subscriptions/${ref}/cancel`, { reason: o.reason ?? '', ...(o.atPeriodEnd ? { at_period_end: true } : {}) }).catch(die)
       success(o.atPeriodEnd ? `Subscription ${res.subscription.short_id} ends on ${fmtDate(res.subscription.current_period_end)}` : `Subscription canceled: ${res.subscription.short_id}`)
+    }))
+  cmd.addCommand(new Command('resume').argument('<ref>').description('Undo "cancel at period end", before the period ends')
+    .action(async (ref: string) => {
+      const res = await http.post<{ subscription: SubRow }>(`/subscriptions/${ref}/resume`, {}).catch(die)
+      success(`Subscription ${res.subscription.short_id} goes on`)
     }))
   cmd.addCommand(new Command('invoices').argument('<ref>').description('A subscription\'s invoices, newest period first').option('--expand', 'Also read number and payment status').option(...outputOption())
     .action(async (ref: string, o: { expand?: boolean; output: string }) => {
@@ -317,6 +322,36 @@ function subscriptionsCommand(http: ApiClient, cli: string): Command {
         }
       }
       if (refused) fatal(`${refused} of ${inputs.length} not attached`)
+    }))
+  return cmd
+}
+
+// ── refunds due ─────────────────────────────────────────────────────────────
+type RefundRow = { id: string; subscription_id: string; customer_id: string; invoice_id: string; amount_cents: number; currency: string; status: string; note: string | null; created_at: number }
+function refundsCommand(http: ApiClient): Command {
+  const list = async (opts: { output: string; status?: string }) => {
+    if (opts.status && opts.status !== 'due' && opts.status !== 'settled') fatal('--status is due or settled')
+    const res = await http.get<{ refunds: RefundRow[] }>(`/refunds${opts.status ? `?status=${opts.status}` : ''}`).catch(die)
+    printOutput(res.refunds, opts.output, (wide) => {
+      table(res.refunds, [
+        { key: 'id', label: 'ID' },
+        { key: 'status', label: 'STATUS' },
+        { key: 'amount_cents', label: 'AMOUNT', fmt: (v, r) => fmtMoney(v as number, (r as RefundRow).currency) },
+        { key: 'customer_id', label: 'CUSTOMER' },
+        { key: 'invoice_id', label: 'INVOICE' },
+        { key: 'created_at', label: 'AT', fmt: (v) => fmtDate(v as number) },
+        { key: 'subscription_id', label: 'SUBSCRIPTION', wide: true },
+        { key: 'note', label: 'NOTE', wide: true, fmt: (v) => (v as string) ?? '' },
+      ] as ColDef<RefundRow>[], { wide, emptyHint: 'No refunds.' })
+      summary(`${res.refunds.length} refund${res.refunds.length !== 1 ? 's' : ''}`)
+    }, 'id')
+  }
+  const cmd = new Command('refunds').description('Fees owed back after a withdrawal (billing moves no money)')
+  cmd.addCommand(new Command('ls').description('List them, newest first').option('--status <status>', 'due | settled').option(...outputOption()).action(list))
+  cmd.addCommand(new Command('settle').argument('<id>').description('Record that it was paid back').requiredOption('--note <note>', 'How, e.g. a bank reference')
+    .action(async (id: string, o: { note: string }) => {
+      const res = await http.post<{ refund: RefundRow }>(`/refunds/${id}/settle`, { note: o.note }).catch(die)
+      success(`Settled: ${fmtMoney(res.refund.amount_cents, res.refund.currency)}`)
     }))
   return cmd
 }
@@ -430,6 +465,7 @@ export function buildBillingCommand(deps: BillingCliDeps): Command {
   billing.addCommand(plansCommand(http, cli))
   billing.addCommand(subscriptionsCommand(http, cli))
   billing.addCommand(usageCommand(http, cli))
+  billing.addCommand(refundsCommand(http))
   billing.addCommand(closeCommand(http))
   return billing
 }
