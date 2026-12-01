@@ -68,6 +68,7 @@ describe('1.00 USD per 21 900 RU-minutes', () => {
     expect(closed.report.closed[0].total_cents).toBe(preview)
     expect(invoicesRaised[0]).toEqual({
       customer_id: 'cus_1', currency: 'USD',
+      metadata: { billing_subscription_id: sub.id, billing_period_start: sub.current_period_start },
       lines: [
         { description: 'p base fee', quantity: 1, unit_price_cents: 500 },
         { description: 'ru_minutes (657000 sum) @ 1.00 USD per 21900 ru_minutes', quantity: 1, unit_price_cents: 3000 },

@@ -36,7 +36,7 @@ info:
     **Who may do what is org-service's to say.** This service registers its
     actions with org-service at boot (the app `billing`) and every route names
     the one it needs: `billing.read`, `billing.subscribe`, `billing.meter`,
-    `billing.configure` (metrics and plans), `billing.close`. A credential that
+    `billing.configure` (metrics and plans), `billing.close`, `billing.invoice.attach`. A credential that
     only reads (a read-only API token, an agent or key with read access) is
     refused the last four with `403 forbidden` and `permission`. A service token
     may subscribe and meter, is refused the price list and the close, and alone
@@ -403,6 +403,48 @@ paths:
         "403": { description: "Missing billing.subscribe / billing.meter (a viewer, a read-only credential) — a service token may" }
         "404": { description: No such subscription, or plan_not_found }
         "409": { description: "already_canceled · managed_by_provider · conflict (retry)" }
+
+  /subscriptions/{ref}/invoices:
+    parameters:
+      - { name: ref, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [subscriptions]
+      summary: A subscription's invoices, newest period first
+      description: |
+        Those its period closes raised (`close`) and those issued elsewhere and attached (`attached`). `billing.read`.
+        With `limit` or `offset` the answer also has `next_offset` (null on the last page); the same goes for `/metrics`,
+        `/plans`, `/subscriptions` and `/usage` (`limit` 1-500).
+      parameters:
+        - { name: expand, in: query, description: "Adds number, number_text and payment_status from invoice-service; a row it cannot answer for has invoice_unavailable.", schema: { type: string, enum: [invoice] } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 500 } }
+        - { name: offset, in: query, schema: { type: integer, minimum: 0 } }
+      responses:
+        "200":
+          description: "invoices: [{ period_start, period_end, invoice_id, total_cents, currency, kind }]"
+        "404": { description: subscription_not_found }
+    post:
+      tags: [subscriptions]
+      summary: Attach an invoice issued elsewhere to a period
+      description: |
+        `billing.invoice.attach` (not for service tokens). One invoice per period; the close raises none for it. There is no detach.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [invoice_id, period_start]
+              properties:
+                invoice_id: { type: string, description: "invoice-service id or short id" }
+                period_start:
+                  description: "A period billing closed or the current one: its start in epoch ms, or that date in UTC (YYYY-MM-DD)."
+                  oneOf: [{ type: integer }, { type: string, format: date }]
+      responses:
+        "201": { description: Attached }
+        "400": { description: "unknown_period (the body lists period_starts)" }
+        "404": { description: subscription_not_found or invoice_not_found }
+        "409": { description: "period_already_invoiced, invoice_is_draft, invoice_void, invoice_customer_mismatch, close_in_progress" }
+        "502": { description: invoice_unavailable }
 
   /subscriptions/{ref}/provider:
     put:

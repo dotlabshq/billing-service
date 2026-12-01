@@ -1,12 +1,12 @@
 import { createHash } from 'node:crypto'
 import { type FoldBase, FoldBaseError } from '@baseworks/foldbase'
-import { MetricEvents, PlanEvents, SubscriptionEvents, UsageEvents, CloseEvents } from '@baseworks/billing/events'
+import { MetricEvents, PlanEvents, SubscriptionEvents, UsageEvents, CloseEvents, AttachmentEvents } from '@baseworks/billing/events'
 import type { EmitAudit } from '@baseworks/auth/principal'
 import type {
   MetricDto, MetricRow, PlanDto, PlanRow, ChargeDto,
   SubscriptionDto, SubscriptionRow, SubscriptionStatus, Collection,
   UsageDto, UsageRow, PeriodRatingDto, RatedLineDto, Aggregation, Limits,
-  CloseRow, CloseResultDto, UnitPrice,
+  CloseRow, CloseResultDto, UnitPrice, AttachmentRow, SubscriptionInvoice,
 } from '@baseworks/billing'
 import * as dec from './lib/decimal.js'
 import { generateShortId } from '@baseworks/core'
@@ -48,15 +48,46 @@ export type Invoicer = (o: {
   customer_id: string
   currency: string
   lines: Array<{ description: string; quantity: number; unit_price_cents: number }>
+  /** Which subscription and period it is for: generic metadata, so the invoice can be traced from its own side. */
+  metadata: { billing_subscription_id: string; billing_period_start: number }
   due_at?: number
 }) => Promise<{ id: string; number: number | null }>
 
-/** Add one calendar month to an epoch-millis timestamp. */
-function addMonth(ms: number): number {
+export interface AttachInput { invoice_id: string; period_start: number | string }
+export interface PageInput { limit?: number | undefined; offset?: number | undefined }
+/** What invoice-service says about an invoice somebody wants to attach. */
+export interface FoundInvoice { id: string; status: string; customer_id: string; total_cents: number; currency: string }
+
+const daysInMonth = (year: number, month: number): number => new Date(Date.UTC(year, month + 1, 0)).getUTCDate()
+/**
+ * A calendar month after `ms`, in UTC, at the same time of day. A day the month lacks clamps to its last day, and the
+ * cycle's own day (`anchorDay`, the day the subscription started) comes back after it: Jan 31 → Feb 28 → Mar 31. A cycle
+ * that had already drifted before the clamp (Jan 31 → Mar 3) stays on the day it is on: moving it would make one period
+ * much longer or shorter than a month.
+ */
+export function addMonth(ms: number, anchorDay: number = new Date(ms).getUTCDate()): number {
   const d = new Date(ms)
-  d.setMonth(d.getMonth() + 1)
+  const [year, month, day] = [d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()]
+  const onCycle = day === Math.min(anchorDay, daysInMonth(year, month))
+  const [toYear, toMonth] = month === 11 ? [year + 1, 0] : [year, month + 1]
+  return Date.UTC(toYear, toMonth, Math.min(onCycle ? anchorDay : day, daysInMonth(toYear, toMonth)),
+    d.getUTCHours(), d.getUTCMinutes(), d.getUTCSeconds(), d.getUTCMilliseconds())
+}
+/** The end a close before 1.3.0 gave a period (`setMonth`, which overflows): only to show what such a close did not record. */
+function overflowingMonth(ms: number): number {
+  const d = new Date(ms)
+  d.setUTCMonth(d.getUTCMonth() + 1)
   return d.getTime()
 }
+const dateOf = (ms: number): string => new Date(ms).toISOString().slice(0, 10)
+/** The page asked for; everything when nothing was. */
+export const pageOfList = <T>(all: T[], p: PageInput): T[] =>
+  all.slice(p.offset ?? 0, p.limit === undefined ? undefined : (p.offset ?? 0) + p.limit)
+/** The newest first, ties by id, so a page boundary falls in the same place every time. */
+const newestFirst = <T extends { id: string; created_at: number }>(rows: T[]): T[] =>
+  rows.sort((a, b) => b.created_at - a.created_at || (a.id < b.id ? 1 : -1))
+/** What a paged read looks at (foldbase's own maximum); an unpaged one keeps the cap it had. */
+const ALL = 10_000
 
 /**
  * The billing config domain over foldbase (metrics + plans). Per-org (tenant =
@@ -153,6 +184,7 @@ export function createStore(fb: FoldBase) {
       subscriptions: t.catalog(SubscriptionEvents),
       usage: t.catalog(UsageEvents),
       closes: t.catalog(CloseEvents),
+      attachments: t.catalog(AttachmentEvents),
       version: (streamId: string) => t.streamVersion(streamId).then((v) => v.version),
     }
   }
@@ -167,10 +199,10 @@ export function createStore(fb: FoldBase) {
     return null
   }
   /** Archived metrics are left out unless asked for: they are history, not something to put on a new plan. */
-  async function listMetrics(org_id: string, opts: { include_archived?: boolean } = {}): Promise<Metric[]> {
+  async function listMetrics(org_id: string, opts: { include_archived?: boolean; all?: boolean } = {}): Promise<Metric[]> {
     const { q } = scoped(org_id)
-    const res = await q.query<MetricRow>('metrics', { sort: ['-created_at'], limit: 500 })
-    return res.rows.filter((r) => opts.include_archived || !r.archived).map(toMetric)
+    const res = await q.query<MetricRow>('metrics', { sort: ['-created_at'], limit: opts.all ? ALL : 500 })
+    return newestFirst(res.rows).filter((r) => opts.include_archived || !r.archived).map(toMetric)
   }
   async function getMetric(org_id: string, ref: string): Promise<Metric | null> {
     const r = await metricRowByRef(org_id, ref); return r ? toMetric(r) : null
@@ -236,10 +268,10 @@ export function createStore(fb: FoldBase) {
     return out
   }
   /** Archived plans are left out unless asked for. They stay readable by ref and are still rated on the subscriptions they have. */
-  async function listPlans(org_id: string, opts: { include_archived?: boolean } = {}): Promise<Plan[]> {
+  async function listPlans(org_id: string, opts: { include_archived?: boolean; all?: boolean } = {}): Promise<Plan[]> {
     const { q } = scoped(org_id)
-    const res = await q.query<PlanRow>('plans', { sort: ['-created_at'], limit: 500 })
-    return res.rows.filter((r) => opts.include_archived || !r.archived).map(toPlan)
+    const res = await q.query<PlanRow>('plans', { sort: ['-created_at'], limit: opts.all ? ALL : 500 })
+    return newestFirst(res.rows).filter((r) => opts.include_archived || !r.archived).map(toPlan)
   }
   async function getPlan(org_id: string, ref: string): Promise<Plan | null> {
     const r = await planRowByRef(org_id, ref); return r ? toPlan(r) : null
@@ -301,10 +333,10 @@ export function createStore(fb: FoldBase) {
     }
     return null
   }
-  async function listSubscriptions(org_id: string, opts: { status?: string; customer_id?: string } = {}): Promise<Subscription[]> {
-    const rows = await listSubscriptionRows(org_id, opts)
+  async function listSubscriptions(org_id: string, opts: { status?: string; customer_id?: string; all?: boolean } = {}): Promise<Subscription[]> {
+    const rows = newestFirst(await listSubscriptionRows(org_id, opts))
     const limits = await planLimitsById(org_id)
-    return rows.slice(0, 500).map((r) => toSubscription(r, limits.get(r.plan_id)))
+    return (opts.all ? rows : rows.slice(0, 500)).map((r) => toSubscription(r, limits.get(r.plan_id)))
   }
   async function getSubscription(org_id: string, ref: string): Promise<Subscription | null> {
     const r = await subRowByRef(org_id, ref)
@@ -430,14 +462,15 @@ export function createStore(fb: FoldBase) {
     }
     return (await getUsageById(org_id, id))!
   }
-  async function listUsage(org_id: string, opts: { subscription_id: string; period?: number }): Promise<Usage[]> {
+  async function listUsage(org_id: string, opts: { subscription_id: string; period?: number; all?: boolean }): Promise<Usage[]> {
     const sub = await subRowByRef(org_id, opts.subscription_id)
     if (!sub) throw new StoreError(404, 'subscription_not_found', `Subscription not found: ${opts.subscription_id}`)
     const { q } = scoped(org_id)
+    const limit = opts.all ? ALL : 1000
     const res = opts.period !== undefined
-      ? await q.query<UsageRow>('usage', { where: { subscription_id: { eq: sub.id }, period: { eq: opts.period } }, sort: ['-created_at'], limit: 1000 })
-      : await q.query<UsageRow>('usage', { where: { subscription_id: { eq: sub.id } }, sort: ['-created_at'], limit: 1000 })
-    return res.rows.map(toUsage)
+      ? await q.query<UsageRow>('usage', { where: { subscription_id: { eq: sub.id }, period: { eq: opts.period } }, sort: ['-created_at'], limit })
+      : await q.query<UsageRow>('usage', { where: { subscription_id: { eq: sub.id } }, sort: ['-created_at'], limit })
+    return newestFirst(res.rows).map(toUsage)
   }
   /** Aggregate usage readings exactly (decimals, not doubles): count the readings, add them, or take the peak. */
   function aggregate(rows: UsageRow[], agg: Aggregation): dec.Dec {
@@ -477,11 +510,12 @@ export function createStore(fb: FoldBase) {
         unit_amount_cents: charge.unit_amount_cents, unit_price: charge.unit_price, unit_price_text: priceText(charge, plan.currency), amount_cents,
       } as RatedLine)
     }
-    const total_cents = plan.base_amount_cents + lines.reduce((s, l) => s + l.amount_cents, 0)
+    const invoice_attached = !!(await rowById(org_id, 'attachments', periodStreamId('attach', sub.id, period)))
+    const total_cents = invoice_attached ? 0 : plan.base_amount_cents + lines.reduce((s, l) => s + l.amount_cents, 0)
     return {
       subscription_id: sub.id, plan_code: plan.code, currency: plan.currency,
       period, period_start: sub.current_period_start, period_end: sub.current_period_end,
-      base_amount_cents: plan.base_amount_cents, lines, total_cents,
+      base_amount_cents: plan.base_amount_cents, lines, total_cents, invoice_attached,
     }
   }
 
@@ -574,21 +608,26 @@ export function createStore(fb: FoldBase) {
   }
 
   // ── period close (ADR-011 §3) ─────────────────────────────────────────────--
-  /** Deterministic per-(subscription, period) marker id → idempotent close. */
-  function closeStreamId(subscription_id: string, period: number): string {
-    return createHash('sha256').update(`close:${subscription_id}:${period}`).digest('hex')
+  /** Deterministic per-(subscription, period) stream ids → one close, and one attached invoice, per period. */
+  function periodStreamId(kind: 'close' | 'attach', subscription_id: string, period: number): string {
+    return createHash('sha256').update(`${kind}:${subscription_id}:${period}`).digest('hex')
   }
-  async function getCloseMarker(org_id: string, id: string): Promise<CloseRow | null> {
+  async function rowById<T>(org_id: string, table: 'closes' | 'attachments', id: string): Promise<T | null> {
     const { q } = scoped(org_id)
-    const res = await q.query<CloseRow>('closes', { where: { id: { eq: id } }, limit: 1 })
+    const res = await q.query<T>(table, { where: { id: { eq: id } }, limit: 1 })
     return res.rows[0] ?? null
+  }
+  async function rowsOf<T>(org_id: string, table: 'closes' | 'attachments', subscription_id: string): Promise<T[]> {
+    const { q } = scoped(org_id)
+    const res = await q.query<T>(table, { where: { subscription_id: { eq: subscription_id } }, limit: ALL })
+    return res.rows
   }
   /** Filtered here rather than in the query: a NULL status is `active`. */
   async function listSubscriptionRows(org_id: string, opts: { status?: string; customer_id?: string } = {}): Promise<SubscriptionRow[]> {
     const { q } = scoped(org_id)
     const res = await q.query<SubscriptionRow>('subscriptions', {
       ...(opts.customer_id ? { where: { customer_id: { eq: opts.customer_id } } } : {}),
-      sort: ['-created_at'], limit: 2000,
+      sort: ['-created_at'], limit: ALL,
     })
     return opts.status ? res.rows.filter((r) => statusOf(r) === opts.status) : res.rows
   }
@@ -596,18 +635,20 @@ export function createStore(fb: FoldBase) {
    *  step is guarded so a re-run (or a resumed crash) converges to one invoice. */
   async function closeOne(org_id: string, sub: SubscriptionRow, opts: { due_at?: number; as_of: number }, audit: Audit, invoicer: Invoicer): Promise<CloseResult> {
     const period = sub.current_period_start
-    const markerId = closeStreamId(sub.id, period)
-    const existing = await getCloseMarker(org_id, markerId)
+    const markerId = periodStreamId('close', sub.id, period)
+    const existing = await rowById<CloseRow>(org_id, 'closes', markerId)
     const { closes, subscriptions, version } = scoped(org_id)
     let invoice_id: string | null = existing ? (existing.invoice_id || null) : null
     let invoice_number: number | null = null
     let total_cents = existing?.total_cents ?? 0
     let currency = existing?.currency ?? sub.currency
     let wasClosed = !!existing
+    let attached = false
 
     if (!existing) {
       const rating = await rateSubscriptionPeriod(org_id, sub.id, { period })
       total_cents = rating.total_cents; currency = rating.currency
+      attached = rating.invoice_attached // the period has its invoice: total 0, none is raised
       if (rating.total_cents > 0) {
         const lines: Array<{ description: string; quantity: number; unit_price_cents: number }> = []
         if (rating.base_amount_cents > 0) lines.push({ description: `${rating.plan_code} base fee`, quantity: 1, unit_price_cents: rating.base_amount_cents })
@@ -625,11 +666,14 @@ export function createStore(fb: FoldBase) {
           // A price per N units, or an edge: one line for the rated total in whole cents, with the exact price in its text.
           lines.push({ description: `${label} @ ${l.unit_price_text}`, quantity: 1, unit_price_cents: l.amount_cents })
         }
-        const inv = await invoicer({ customer_id: sub.customer_id, currency: rating.currency, lines, ...(opts.due_at !== undefined ? { due_at: opts.due_at } : {}) })
+        const inv = await invoicer({
+          customer_id: sub.customer_id, currency: rating.currency, lines, metadata: { billing_subscription_id: sub.id, billing_period_start: period },
+          ...(opts.due_at !== undefined ? { due_at: opts.due_at } : {}),
+        })
         invoice_id = inv.id; invoice_number = inv.number
       }
       try {
-        await closes.emit(markerId, 0, 'PeriodClosed', { subscription_id: sub.id, period, invoice_id: invoice_id ?? '', total_cents, currency, at: Date.now() }, audit)
+        await closes.emit(markerId, 0, 'PeriodClosed', { subscription_id: sub.id, period, invoice_id: invoice_id ?? '', total_cents, currency, period_end: sub.current_period_end, at: Date.now() }, audit)
       } catch (e) {
         if (!(e instanceof FoldBaseError && e.status === 409)) throw e
         wasClosed = true // a concurrent run closed it first
@@ -643,12 +687,12 @@ export function createStore(fb: FoldBase) {
     // resumable-crash case (marker committed, roll didn't) re-rolls on the next run.
     if (sub.current_period_end <= opts.as_of && sub.current_period_start === period && statusOf(sub) === 'active') {
       try {
-        await subscriptions.emit(sub.id, await version(sub.id), 'SubscriptionPeriodRolled', { current_period_start: sub.current_period_end, current_period_end: addMonth(sub.current_period_end), at: Date.now() }, audit)
+        await subscriptions.emit(sub.id, await version(sub.id), 'SubscriptionPeriodRolled', { current_period_start: sub.current_period_end, current_period_end: addMonth(sub.current_period_end, new Date(sub.started_at).getUTCDate()), at: Date.now() }, audit)
       } catch (e) {
         if (!(e instanceof FoldBaseError && e.status === 409)) throw e
       }
     }
-    return { subscription_id: sub.id, subscription_short_id: sub.short_id, period, invoice_id, invoice_number, total_cents, currency, status: wasClosed ? 'skipped' : 'closed', ...(wasClosed ? { reason: 'already_closed' } : {}) }
+    return { subscription_id: sub.id, subscription_short_id: sub.short_id, period, invoice_id, invoice_number, total_cents, currency, status: wasClosed ? 'skipped' : 'closed', ...(wasClosed ? { reason: 'already_closed' } : attached ? { reason: 'invoice_attached' } : {}) }
   }
   /** Walk due active subscriptions and close each period. Idempotent + resumable. */
   async function closePeriods(org_id: string, opts: ClosePeriodsInput, audit: Audit, invoicer: Invoicer): Promise<{ closed: CloseResult[]; skipped: CloseResult[] }> {
@@ -675,7 +719,60 @@ export function createStore(fb: FoldBase) {
     return { closed, skipped }
   }
 
+  // ── a subscription's invoices (1.3.0) ─────────────────────────────────────--
+  /** The invoices of a subscription's periods, the newest period first: those its closes raised and the attached ones. */
+  async function listSubscriptionInvoices(org_id: string, ref: string, page: PageInput = {}): Promise<SubscriptionInvoice[]> {
+    const sub = await subRowByRef(org_id, ref)
+    if (!sub) throw new StoreError(404, 'subscription_not_found', `Subscription not found: ${ref}`)
+    const closed: SubscriptionInvoice[] = (await rowsOf<CloseRow>(org_id, 'closes', sub.id))
+      .filter((c) => c.invoice_id)
+      .map((c) => ({
+        period_start: c.period,
+        // A close from before 1.3.0 does not say where its period ended.
+        period_end: c.period_end ?? (c.period === sub.current_period_start ? sub.current_period_end : overflowingMonth(c.period)),
+        invoice_id: c.invoice_id, total_cents: c.total_cents, currency: c.currency, kind: 'close',
+      }))
+    const attached: SubscriptionInvoice[] = (await rowsOf<AttachmentRow>(org_id, 'attachments', sub.id))
+      .map((r) => ({ period_start: r.period, period_end: r.period_end, invoice_id: r.invoice_id, total_cents: r.total_cents, currency: r.currency, kind: 'attached' }))
+    return pageOfList([...closed, ...attached].sort((a, b) => b.period_start - a.period_start || a.kind.localeCompare(b.kind)), page)
+  }
+  /** Attach an invoice issued elsewhere to one of the subscription's periods. One invoice per period. */
+  async function attachInvoice(org_id: string, ref: string, input: AttachInput, audit: Audit, find: (ref: string) => Promise<FoundInvoice>): Promise<SubscriptionInvoice> {
+    const sub = await subRowByRef(org_id, ref)
+    if (!sub) throw new StoreError(404, 'subscription_not_found', `Subscription not found: ${ref}`)
+    // The periods billing knows: those it closed and the current one. Start → end.
+    const periods = new Map((await rowsOf<CloseRow>(org_id, 'closes', sub.id)).map((c) => [c.period, c.period_end ?? overflowingMonth(c.period)]))
+    periods.set(sub.current_period_start, sub.current_period_end)
+    const start = [...periods.keys()].find((p) => (typeof input.period_start === 'number' ? p === input.period_start : dateOf(p) === input.period_start))
+    if (start === undefined) {
+      const known = [...periods.keys()].sort((a, b) => b - a).slice(0, 36)
+      throw new StoreError(400, 'unknown_period',
+        `The subscription has no period starting ${input.period_start}. Its periods start on: ${known.map(dateOf).join(', ')}`, { period_starts: known })
+    }
+    const taken = () => new StoreError(409, 'period_already_invoiced', `The period starting ${dateOf(start)} already has an invoice`)
+    const close = await rowById<CloseRow>(org_id, 'closes', periodStreamId('close', sub.id, start))
+    const id = periodStreamId('attach', sub.id, start)
+    if (close?.invoice_id || (await rowById(org_id, 'attachments', id))) throw taken()
+
+    const invoice = await find(input.invoice_id)
+    if (invoice.status === 'draft') throw new StoreError(409, 'invoice_is_draft', 'A draft is not an invoice yet: finalize it first')
+    // There is no detach: a void invoice would hold the period's one place for good.
+    if (invoice.status === 'void') throw new StoreError(409, 'invoice_void', 'A void invoice cannot be attached')
+    if (invoice.customer_id !== sub.customer_id) throw new StoreError(409, 'invoice_customer_mismatch', 'The invoice belongs to another customer')
+
+    const row = { period_end: periods.get(start)!, invoice_id: invoice.id, total_cents: invoice.total_cents, currency: invoice.currency }
+    const { attachments } = scoped(org_id)
+    try {
+      await attachments.emit(id, 0, 'PeriodInvoiceAttached', { subscription_id: sub.id, period: start, ...row, at: Date.now() }, audit)
+    } catch (e) {
+      if (e instanceof FoldBaseError && e.status === 409) throw taken()
+      throw e
+    }
+    return { period_start: start, ...row, kind: 'attached' }
+  }
+
   return {
+    listSubscriptionInvoices, attachInvoice,
     listMetrics, getMetric, createMetric, updateMetric, archiveMetric,
     listPlans, getPlan, createPlan, updatePlan, archivePlan,
     listSubscriptions, getSubscription, createSubscription, cancelSubscription, changePlan, reconcileProvider,

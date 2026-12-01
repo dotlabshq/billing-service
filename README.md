@@ -78,6 +78,16 @@ Every field is **snake_case** (`short_id`, `customer_id`, `plan_id`, `base_amoun
 `providerRef`, `planCode`, `currentPeriodStart`, `currentPeriodEnd`, `cancelAtPeriodEnd`, `endedReason`, `asOf`, `dueAt`)
 is read the way it was meant; answers are snake_case only. The contract is [`openapi.yaml`](./openapi.yaml).
 
+## A subscription's invoices (1.3.0)
+
+`GET /subscriptions/:id/invoices` (`billing.read`; `?expand=invoice`, `limit`, `offset`) and `POST /subscriptions/:id/invoices`
+`{ invoice_id, period_start }` (`billing.invoice.attach`). One invoice per period, no detach; the close raises none for a period
+that has an attached one. Invoices billing raises carry `metadata.billing_subscription_id` and `billing_period_start`; the link is
+kept here only, invoice-service knows no subscription. All lists take `limit`/`offset` and then answer `next_offset`.
+
+Periods are calendar months in UTC. A day the month lacks clamps to its last day and the cycle returns to the day the
+subscription started: Jan 31 → Feb 28 → Mar 31.
+
 ## Archiving meters and plans (1.2.0)
 
 `DELETE /metrics/:ref` and `DELETE /plans/:ref` **archive**; nothing is deleted (before 1.2.0 the read-model row was removed, so a
@@ -195,6 +205,7 @@ the same person's session, read-only token and agent get different answers.
 | `billing.meter` | member | write | recording usage |
 | `billing.configure` | admin | write | the price list: creating, changing and archiving metrics and plans, and their limits (a plan's, a customer's override) |
 | `billing.close` | admin | write | closing periods into invoices |
+| `billing.invoice.attach` | admin | write | attaching an invoice issued elsewhere to a period (not for service tokens) |
 
 A read-only credential (a read-only API token, an agent or key with read access) can read and never write.
 
@@ -244,6 +255,7 @@ invoice-service 0.3.0 (the period close sends it snake_case).
 
 `@baseworks/billing/mcp` exports `billingTools()` for an MCP server built with `@baseworks/mcp` (`billing_list_metrics`,
 `billing_list_plans`, `billing_get_plan`, `billing_list_subscriptions`, `billing_get_subscription`, `billing_list_usage`,
+`billing_list_subscription_invoices`, `billing_attach_subscription_invoices`,
 `billing_rate_subscription`, `billing_create_subscription`, `billing_change_plan`, `billing_cancel_subscription`,
 `billing_record_usage`, `billing_create_metric`, `billing_create_plan`, `billing_update_plan`, `billing_archive_metric`, `billing_archive_plan`, `billing_set_plan_limits`, `billing_set_subscription_limits`, `billing_close_periods`). See
 the [client README](./clients/ts/README.md). mcp-service has not composed them yet.

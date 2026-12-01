@@ -1,5 +1,5 @@
 import { defineProjection, type PolicyDef } from '@baseworks/foldbase'
-import { MetricEvents, PlanEvents, SubscriptionEvents, UsageEvents, CloseEvents } from './events.js'
+import { MetricEvents, PlanEvents, SubscriptionEvents, UsageEvents, CloseEvents, AttachmentEvents } from './events.js'
 
 /**
  * Read models registered on boot (idempotent). Projection names have NO `read_`
@@ -106,11 +106,26 @@ export const readCloses = defineProjection('closes', CloseEvents, (on) => ({
     invoice_id: e.invoice_id,
     total_cents: e.total_cents,
     currency: e.currency,
+    // `!` on an optional field: the mapper records a path, and a path an event does not carry writes NULL.
+    period_end: e.period_end!,
     created_at: e.at,
   })),
 }))
 
-export const PROJECTIONS = [readMetrics, readPlans, readSubscriptions, readUsage, readCloses] as const
+// Invoices issued elsewhere, attached to a period. Row keyed by the attach stream id: one per subscription-period.
+export const readAttachments = defineProjection('attachments', AttachmentEvents, (on) => ({
+  PeriodInvoiceAttached: on.PeriodInvoiceAttached.upsert((e) => ({
+    subscription_id: e.subscription_id,
+    period: e.period,
+    period_end: e.period_end,
+    invoice_id: e.invoice_id,
+    total_cents: e.total_cents,
+    currency: e.currency,
+    created_at: e.at,
+  })),
+}))
+
+export const PROJECTIONS = [readMetrics, readPlans, readSubscriptions, readUsage, readCloses, readAttachments] as const
 
 export const POLICIES: PolicyDef[] = [
   { name: 'metrics', role: 'admin' },
@@ -118,4 +133,5 @@ export const POLICIES: PolicyDef[] = [
   { name: 'subscriptions', role: 'admin' },
   { name: 'usage', role: 'admin' },
   { name: 'closes', role: 'admin' },
+  { name: 'attachments', role: 'admin' },
 ]

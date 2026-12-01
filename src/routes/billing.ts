@@ -4,11 +4,11 @@ import { z } from 'zod'
 import type { Redis } from 'ioredis'
 import { requireOrg } from '@baseworks/org/hono'
 import { createCustomersClient, CustomersError } from '@baseworks/customers'
-import { createInvoiceClient } from '@baseworks/invoice'
+import { createInvoiceClient, InvoiceError } from '@baseworks/invoice'
 import { auditOf, requireAuth } from '../lib/auth.js'
 import { acquireLock } from '../lib/lock.js'
 import { permit, type OrgAccess } from '../lib/org.js'
-import { StoreError, type Store, type Invoicer } from '../store.js'
+import { StoreError, pageOfList, type Store, type Invoicer, type FoundInvoice, type PageInput } from '../store.js'
 
 const Agg = z.enum(['count', 'sum', 'max'])
 const UnitPrice = z.object({ amount_cents: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER), per_units: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER) })
@@ -28,6 +28,7 @@ const UpdatePlan = z.object({ name: z.string().min(1).optional(), base_amount_ce
 const CreateSub = z.object({ customer_id: z.string().min(1), plan_id: z.string().min(1), collection: z.enum(['invoice', 'provider']).optional() })
 const CancelSub = z.object({ reason: z.string().optional() })
 const ChangePlan = z.object({ plan_id: z.string().min(1) })
+const AttachInvoice = z.object({ invoice_id: z.string().min(1), period_start: z.union([z.number().int(), z.string().regex(/^\d{4}-\d{2}-\d{2}$/)]) })
 const ProviderState = z.object({
   provider: z.string().min(1),
   provider_ref: z.string().min(1),
@@ -76,6 +77,21 @@ function renamed(body: unknown): unknown {
 }
 const body = <T extends z.ZodTypeAny>(schema: T) => zValidator('json', z.preprocess(renamed, schema) as unknown as T)
 
+/** `?limit` (1-500) and `?offset` of a list. Without either, a list answers as it always did. */
+const Page = z.object({ limit: z.coerce.number().int().min(1).max(500).optional(), offset: z.coerce.number().int().min(0).optional() })
+function pageQuery(c: { req: { query: (k: string) => string | undefined } }): PageInput {
+  const parsed = Page.safeParse({ limit: c.req.query('limit'), offset: c.req.query('offset') })
+  if (!parsed.success) throw new StoreError(400, 'bad_page', 'limit is 1 to 500 and offset a non-negative integer')
+  return parsed.data
+}
+const isPaged = (p: PageInput): boolean => p.limit !== undefined || p.offset !== undefined
+/** `rows` under `key`; a paged request also gets `next_offset` (null on the last page). */
+function paged<T>(key: string, all: T[], p: PageInput): Record<string, unknown> {
+  if (!isPaged(p)) return { [key]: all }
+  const end = p.limit === undefined ? all.length : (p.offset ?? 0) + p.limit
+  return { [key]: pageOfList(all, p), next_offset: end < all.length ? end : null }
+}
+
 function fail(err: unknown): never {
   if (err instanceof StoreError) throw err
   throw new StoreError(500, 'internal', (err as Error).message)
@@ -114,6 +130,8 @@ export function billingRouter(store: Store, orgBaseUrl: string, customersBaseUrl
   const meter = permit(org, 'billing.meter')
   const configure = permit(org, 'billing.configure', { service: false })
   const close = permit(org, 'billing.close', { service: false })
+  // Attaching an invoice decides that a period is not invoiced again: the seller's own decision.
+  const attach = permit(org, 'billing.invoice.attach', { service: false })
   // The provider path: what a payment provider reports about a subscription it collects. Only a plane service
   // (stripe-service, from a verified Stripe webhook) may say "the customer paid" — a person or an org's integration
   // saying it would be a free subscription. No permission names it: it is a service's, or nobody's.
@@ -134,8 +152,32 @@ export function billingRouter(store: Store, orgBaseUrl: string, customersBaseUrl
     }
   }
 
+  /** invoice-service as the caller, with the request's realm token. */
+  const invoicesFor = (org_id: string, token: string) => createInvoiceClient({ base_url: invoiceBaseUrl, token, org_id })
+  async function findInvoice(org_id: string, token: string, ref: string): Promise<FoundInvoice> {
+    try {
+      const i = await invoicesFor(org_id, token).get(ref)
+      return { id: i.id, status: i.status, customer_id: i.customer_id, total_cents: i.total_cents, currency: i.currency }
+    } catch (e) {
+      if (e instanceof InvoiceError && e.status === 404) throw new StoreError(404, 'invoice_not_found', `Invoice not found: ${ref}`)
+      throw new StoreError(502, 'invoice_unavailable', (e as Error).message)
+    }
+  }
+  /** The close's lock, also taken by an attach: the two must not decide one period's invoice at the same moment. */
+  async function locked<T>(org_id: string, run: (configured: boolean) => Promise<T>): Promise<T> {
+    // No cache means no lock, in production too: the close still runs and its
+    // report says `locked: false`. The marker keeps a re-run from invoicing twice;
+    // what the lock adds is keeping two closes started at the same moment apart.
+    const lock = await acquireLock(kv, `billing:close:lock:${org_id}`)
+    if (lock.configured && !lock.acquired) throw new StoreError(409, 'close_in_progress', 'Another close is already running for this org')
+    try { return await run(lock.configured) } finally { await lock.release() }
+  }
+
   // metrics
-  app.get('/metrics', read, async (c) => c.json({ metrics: await store.listMetrics(orgOf(c), { include_archived: c.req.query('include_archived') === 'true' }) }))
+  app.get('/metrics', read, async (c) => {
+    const page = pageQuery(c)
+    return c.json(paged('metrics', await store.listMetrics(orgOf(c), { include_archived: c.req.query('include_archived') === 'true', all: isPaged(page) }), page))
+  })
   app.get('/metrics/:ref', read, async (c) => {
     const metric = await store.getMetric(orgOf(c), c.req.param('ref'))
     return metric ? c.json({ metric }) : c.json({ error: 'not_found', message: 'Metric not found' }, 404)
@@ -145,7 +187,10 @@ export function billingRouter(store: Store, orgBaseUrl: string, customersBaseUrl
   app.delete('/metrics/:ref', configure, async (c) => { await store.archiveMetric(orgOf(c), c.req.param('ref'), auditOf(c, { org_id: orgOf(c) })).catch(fail); return c.body(null, 204) })
 
   // plans
-  app.get('/plans', read, async (c) => c.json({ plans: await store.listPlans(orgOf(c), { include_archived: c.req.query('include_archived') === 'true' }) }))
+  app.get('/plans', read, async (c) => {
+    const page = pageQuery(c)
+    return c.json(paged('plans', await store.listPlans(orgOf(c), { include_archived: c.req.query('include_archived') === 'true', all: isPaged(page) }), page))
+  })
   app.get('/plans/:ref', read, async (c) => {
     const plan = await store.getPlan(orgOf(c), c.req.param('ref'))
     return plan ? c.json({ plan }) : c.json({ error: 'not_found', message: 'Plan not found' }, 404)
@@ -161,8 +206,9 @@ export function billingRouter(store: Store, orgBaseUrl: string, customersBaseUrl
     // the caller's own external id — so an integration asks "what is my
     // customer on" with the id it already has.
     const customerRef = c.req.query('customer')
+    const page = pageQuery(c)
     const customer_id = customerRef ? (await resolveCustomer(orgOf(c), realmOf(c), customerRef).catch(fail)).id : undefined
-    return c.json({ subscriptions: await store.listSubscriptions(orgOf(c), { ...(status ? { status } : {}), ...(customer_id ? { customer_id } : {}) }) })
+    return c.json(paged('subscriptions', await store.listSubscriptions(orgOf(c), { ...(status ? { status } : {}), ...(customer_id ? { customer_id } : {}), all: isPaged(page) }), page))
   })
   app.get('/subscriptions/:ref', read, async (c) => {
     const subscription = await store.getSubscription(orgOf(c), c.req.param('ref'))
@@ -193,6 +239,36 @@ export function billingRouter(store: Store, orgBaseUrl: string, customersBaseUrl
     return c.json(r)
   })
 
+  // a subscription's invoices: those its closes raised, and ones issued elsewhere and attached
+  app.get('/subscriptions/:ref/invoices', read, async (c) => {
+    const page = pageQuery(c)
+    const expand = c.req.query('expand')
+    if (expand !== undefined && expand !== 'invoice') return c.json({ error: 'bad_expand', message: 'expand is invoice' }, 400)
+    const all = await store.listSubscriptionInvoices(orgOf(c), c.req.param('ref')).catch(fail)
+    const answer = paged('invoices', all, page) as { invoices: typeof all; next_offset?: number | null }
+    if (!expand) return c.json(answer)
+    // Number and payment status as invoice-service has them now; the rows come even when it cannot be asked.
+    const invoices = invoicesFor(orgOf(c), realmOf(c))
+    const expanded: typeof all = []
+    for (let i = 0; i < answer.invoices.length; i += 10) {
+      expanded.push(...await Promise.all(answer.invoices.slice(i, i + 10).map(async (row) => {
+        try {
+          const inv = await invoices.get(row.invoice_id)
+          return { ...row, number: inv.number, number_text: inv.number_text, payment_status: inv.payment_status }
+        } catch {
+          return { ...row, invoice_unavailable: true }
+        }
+      })))
+    }
+    return c.json({ ...answer, invoices: expanded })
+  })
+  app.post('/subscriptions/:ref/invoices', attach, body(AttachInvoice), async (c) => {
+    const org_id = orgOf(c)
+    const invoice = await locked(org_id, () => store.attachInvoice(org_id, c.req.param('ref'), c.req.valid('json'), auditOf(c, { org_id }),
+      (ref) => findInvoice(org_id, realmOf(c), ref)).catch(fail))
+    return c.json({ invoice }, 201)
+  })
+
   // rating preview — what a subscription's period would bill (no invoice)
   app.get('/subscriptions/:ref/rating', read, async (c) => {
     const period = c.req.query('period')
@@ -205,8 +281,9 @@ export function billingRouter(store: Store, orgBaseUrl: string, customersBaseUrl
     const subscription_id = c.req.query('subscription')
     if (!subscription_id) return c.json({ error: 'subscription_required', message: 'Missing ?subscription=<ref>' }, 400)
     const period = c.req.query('period')
-    const usage = await store.listUsage(orgOf(c), { subscription_id, ...(period ? { period: Number(period) } : {}) }).catch(fail)
-    return c.json({ usage })
+    const page = pageQuery(c)
+    const usage = await store.listUsage(orgOf(c), { subscription_id, ...(period ? { period: Number(period) } : {}), all: isPaged(page) }).catch(fail)
+    return c.json(paged('usage', usage, page))
   })
   app.post('/usage', meter, body(RecordUsage), async (c) => {
     const usage = await store.recordUsage(orgOf(c), c.req.valid('json'), auditOf(c, { org_id: orgOf(c) })).catch(fail)
@@ -216,23 +293,17 @@ export function billingRouter(store: Store, orgBaseUrl: string, customersBaseUrl
   // period close — rate due subscription-periods → finalized invoices (idempotent, locked)
   app.post('/close', close, body(CloseBody), async (c) => {
     const org_id = orgOf(c)
-    const invoices = createInvoiceClient({ base_url: invoiceBaseUrl, token: realmOf(c), org_id })
+    const invoices = invoicesFor(org_id, realmOf(c))
     const invoicer: Invoicer = async (o) => {
-      const draft = await invoices.create({ customer_id: o.customer_id, currency: o.currency, lines: o.lines })
+      const draft = await invoices.create({ customer_id: o.customer_id, currency: o.currency, lines: o.lines, metadata: o.metadata })
       const fin = await invoices.finalize(draft.id, o.due_at !== undefined ? { due_at: o.due_at } : {})
       return { id: fin.id, number: fin.number }
     }
-    // No cache means no lock, in production too: the close still runs and its
-    // report says `locked: false`. The marker keeps a re-run from invoicing twice;
-    // what the lock adds is keeping two closes started at the same moment apart.
-    const lock = await acquireLock(kv, `billing:close:lock:${org_id}`)
-    if (lock.configured && !lock.acquired) return c.json({ error: 'close_in_progress', message: 'Another close is already running for this org' }, 409)
-    try {
+    const report = await locked(org_id, async (configured) => {
       const { closed, skipped } = await store.closePeriods(org_id, c.req.valid('json'), auditOf(c, { org_id }), invoicer).catch(fail)
-      return c.json({ report: { locked: lock.configured, closed, skipped } })
-    } finally {
-      await lock.release()
-    }
+      return { locked: configured, closed, skipped }
+    })
+    return c.json({ report })
   })
 
   return app

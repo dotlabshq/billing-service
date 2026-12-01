@@ -395,6 +395,8 @@ export interface PeriodRatingDto {
   base_amount_cents: number
   lines: RatedLineDto[]
   total_cents: number
+  /** An invoice issued elsewhere is attached to the period: the close raises none, and `total_cents` is 0. */
+  invoice_attached: boolean
 }
 export interface PeriodRatingDeprecated {
   /** @deprecated Read `subscription_id`. */
@@ -421,7 +423,54 @@ export interface CloseRow {
   invoice_id: string
   total_cents: number
   currency: string
+  /** NULL on closes written before 1.3.0. */
+  period_end: number | null
   created_at: number
+}
+
+/** An invoice attached to a period. */
+export interface AttachmentRow {
+  id: string
+  subscription_id: string
+  period: number
+  period_end: number
+  invoice_id: string
+  total_cents: number
+  currency: string
+  created_at: number
+}
+
+/** One invoice of a subscription: raised by a period close (`close`), or issued elsewhere and attached (`attached`). */
+export interface SubscriptionInvoice {
+  period_start: number
+  period_end: number
+  invoice_id: string
+  total_cents: number
+  currency: string
+  kind: 'close' | 'attached'
+  /** With `expand: 'invoice'`: the series' counter, the printed number and the payment status from invoice-service. */
+  number?: number | null
+  number_text?: string | null
+  payment_status?: string
+  /** With `expand: 'invoice'`, when invoice-service could not be asked about this one. */
+  invoice_unavailable?: boolean
+}
+
+/** One page of a list: `limit` 1 to 500. */
+export interface PageOptions {
+  limit?: number
+  offset?: number
+}
+
+export interface ListSubscriptionInvoicesOptions extends PageOptions {
+  expand?: 'invoice'
+}
+
+export interface AttachInvoiceInput {
+  /** The invoice's id or short id at invoice-service: not a draft, not void, the subscription's customer's. */
+  invoice_id: string
+  /** The period it covers: its start in epoch ms, or the date (UTC) it starts on, `YYYY-MM-DD`. */
+  period_start: number | string
 }
 
 /** The outcome of closing one subscription-period. */

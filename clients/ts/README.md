@@ -66,6 +66,17 @@ Errors throw `BillingError` (`.status`, `.code`): `409 code_taken`,
 `409 already_canceled`, `409 subscription_canceled` (usage on a canceled sub),
 `403 forbidden` with `permission` (the action org-service says the caller lacks: `billing.read`, `.subscribe`, `.meter`, `.configure`, `.close`).
 
+## A subscription's invoices and paging (1.3.0)
+
+```ts
+await billing.listSubscriptionInvoices(sub.id, { expand: 'invoice' })
+await billing.attachSubscriptionInvoice(sub.id, { invoice_id: 'inv_1', period_start: '2026-11-01' })  // billing.invoice.attach
+const page = await billing.listPlansPage({ limit: 100 })   // page.next_offset: null on the last page
+```
+
+CLI: `billing subscriptions invoices <ref> [--expand]`, `billing subscriptions attach <ref> 2026-11-01=inv_1 2026-12-01=inv_2`.
+Every `billing_list_*` MCP tool takes `limit` (default 100, max 500) and `cursor`, and returns `next`.
+
 ## Archiving and exact prices (1.2.0)
 
 ```ts
@@ -155,7 +166,8 @@ composeTools(customersTools(), invoiceTools(), billingTools())
 
 | Tool | Access | Permission |
 |---|---|---|
-| `billing_list_metrics`, `billing_list_plans`, `billing_get_plan`, `billing_list_subscriptions`, `billing_get_subscription`, `billing_list_usage`, `billing_rate_subscription` | read | `billing.read` |
+| `billing_list_metrics`, `billing_list_plans`, `billing_get_plan`, `billing_list_subscriptions`, `billing_get_subscription`, `billing_list_usage`, `billing_list_subscription_invoices`, `billing_rate_subscription` | read | `billing.read` |
+| `billing_attach_subscription_invoices` | write | `billing.invoice.attach` |
 | `billing_create_subscription`, `billing_change_plan`, `billing_cancel_subscription` | write | `billing.subscribe` |
 | `billing_record_usage` | write | `billing.meter` |
 | `billing_create_metric`, `billing_create_plan`, `billing_update_plan`, `billing_archive_metric`, `billing_archive_plan`, `billing_set_plan_limits`, `billing_set_subscription_limits` | write | `billing.configure` |

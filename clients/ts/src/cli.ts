@@ -162,6 +162,7 @@ type SubRow = {
   current_period_start: number; current_period_end: number
   collection?: string; provider?: string | null; provider_ref?: string | null; cancel_at_period_end?: boolean; ended_reason?: string | null
 }
+type SubInvoiceRow = { period_start: number; period_end: number; invoice_id: string; total_cents: number; currency: string; kind: string; number_text?: string | null; payment_status?: string; invoice_unavailable?: boolean }
 function subscriptionsCommand(http: ApiClient, cli: string): Command {
   const list = async (opts: { output: string; status?: string; customer?: string }) => {
     const p = new URLSearchParams()
@@ -224,6 +225,45 @@ function subscriptionsCommand(http: ApiClient, cli: string): Command {
     .action(async (ref: string, o: { reason?: string }) => {
       const res = await http.post<{ subscription: SubRow }>(`/subscriptions/${ref}/cancel`, { reason: o.reason ?? '' }).catch(die)
       success(`Subscription canceled: ${res.subscription.short_id}`)
+    }))
+  cmd.addCommand(new Command('invoices').argument('<ref>').description('A subscription\'s invoices, newest period first').option('--expand', 'Also read number and payment status').option(...outputOption())
+    .action(async (ref: string, o: { expand?: boolean; output: string }) => {
+      const res = await http.get<{ invoices: SubInvoiceRow[] }>(`/subscriptions/${ref}/invoices${o.expand ? '?expand=invoice' : ''}`).catch(die)
+      printOutput(res.invoices, o.output, (wide) => {
+        table(res.invoices, [
+          { key: 'period_start', label: 'PERIOD START', fmt: (v) => fmtDate(v as number) },
+          { key: 'period_end', label: 'PERIOD END', fmt: (v) => fmtDate(v as number) },
+          { key: 'kind', label: 'KIND' },
+          { key: 'total_cents', label: 'TOTAL', fmt: (v, r) => fmtMoney(v as number, (r as SubInvoiceRow).currency) },
+          ...(o.expand ? [
+            { key: 'number_text', label: 'NUMBER', fmt: (v: unknown) => (v as string) ?? '—' },
+            { key: 'payment_status', label: 'PAYMENT', fmt: (v: unknown, r: unknown) => ((r as SubInvoiceRow).invoice_unavailable ? 'unavailable' : (v as string) ?? '') },
+          ] : []),
+          { key: 'invoice_id', label: 'INVOICE ID' },
+        ] as ColDef<SubInvoiceRow>[], { wide, emptyHint: 'No invoices for this subscription yet.' })
+        summary(`${res.invoices.length} invoice${res.invoices.length !== 1 ? 's' : ''}`)
+      }, 'invoice_id')
+    }))
+  cmd.addCommand(new Command('attach').argument('<ref>').argument('<pairs...>', '"period_start=invoice", e.g. 2026-11-01=inv_123 (the date, UTC, or epoch ms)')
+    .description('Attach invoices issued elsewhere to periods of a subscription (one per period; no detach)')
+    .action(async (ref: string, pairs: string[]) => {
+      const inputs = pairs.map((pair) => {
+        const i = pair.indexOf('=')
+        const period = pair.slice(0, i).trim(), invoice_id = pair.slice(i + 1).trim()
+        if (i < 0 || !invoice_id || !/^(\d{4}-\d{2}-\d{2}|\d+)$/.test(period)) fatal(`expects "period_start=invoice" (YYYY-MM-DD or epoch ms), got '${pair}'`)
+        return { invoice_id, period_start: period.includes('-') ? period : Number(period) }
+      })
+      let refused = 0
+      for (const input of inputs) {
+        try {
+          await http.post(`/subscriptions/${ref}/invoices`, input)
+          success(`Attached ${input.invoice_id} to the period of ${input.period_start}`)
+        } catch (e) {
+          refused++
+          warn(`${input.invoice_id} (${input.period_start}): ${e instanceof Error ? e.message : String(e)}`)
+        }
+      }
+      if (refused) fatal(`${refused} of ${inputs.length} not attached`)
     }))
   return cmd
 }

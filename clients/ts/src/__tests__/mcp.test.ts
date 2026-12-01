@@ -9,14 +9,16 @@ import { billingTools } from '../mcp.js'
 const calls: Array<[string, ...unknown[]]> = []
 const rec = (name: string, result: unknown) => async (...a: unknown[]) => { calls.push([name, ...a]); return result }
 const fake = {
-  listMetrics: rec('listMetrics', [{ id: 'm1' }]),
-  listPlans: rec('listPlans', [{ id: 'p1' }]),
+  listMetricsPage: rec('listMetrics', { metrics: [{ id: 'm1' }] }),
+  listPlansPage: rec('listPlans', { plans: [{ id: 'p1' }] }),
   archiveMetric: async (ref: string) => { calls.push(['archiveMetric', ref]); if (ref === 'used') throw new BillingError(409, 'metric_in_use', 'Plans still charge for it'); return null },
   archivePlan: async (ref: string) => { calls.push(['archivePlan', ref]); return null },
   getPlan: async (ref: string) => { calls.push(['getPlan', ref]); if (ref === 'gone') throw new BillingError(404, 'not_found', 'Plan not found'); return { id: 'p2', code: ref } },
-  listSubscriptions: rec('listSubscriptions', [{ id: 's1' }]),
+  listSubscriptionsPage: rec('listSubscriptions', { subscriptions: [{ id: 's1' }], next_offset: null }),
+  listSubscriptionInvoicesPage: async (ref: string, o: { offset?: number }) => { calls.push(['listSubscriptionInvoices', ref, o]); return { invoices: [{ invoice_id: 'i1' }], next_offset: o.offset ? null : 1 } },
+  attachSubscriptionInvoice: async (ref: string, a: { invoice_id: string }) => { calls.push(['attach', ref, a]); if (a.invoice_id === 'draft') throw new BillingError(409, 'invoice_is_draft', 'A draft is not an invoice yet'); return { ...a, kind: 'attached' } },
   getSubscription: async (ref: string) => { calls.push(['getSubscription', ref]); return { id: ref } },
-  listUsage: rec('listUsage', [{ id: 'u1' }]),
+  listUsagePage: rec('listUsage', { usage: [{ id: 'u1' }] }),
   rateSubscription: rec('rateSubscription', { total_cents: 5200 }),
   createSubscription: async (a: unknown) => { calls.push(['createSubscription', a]); return { id: 'new', ...(a as object) } },
   changeSubscriptionPlan: async (ref: string, plan: string) => { calls.push(['changeSubscriptionPlan', ref, plan]); return { id: ref, plan_id: plan } },
@@ -50,15 +52,17 @@ describe('the tool set', () => {
     expect(tools.map((t) => [t.name, t.access, t.permission])).toEqual([
       ['billing_list_metrics', 'read', 'billing.read'], ['billing_list_plans', 'read', 'billing.read'], ['billing_get_plan', 'read', 'billing.read'],
       ['billing_list_subscriptions', 'read', 'billing.read'], ['billing_get_subscription', 'read', 'billing.read'], ['billing_list_usage', 'read', 'billing.read'],
+      ['billing_list_subscription_invoices', 'read', 'billing.read'],
       ['billing_rate_subscription', 'read', 'billing.read'],
       ['billing_create_subscription', 'write', 'billing.subscribe'], ['billing_change_plan', 'write', 'billing.subscribe'], ['billing_cancel_subscription', 'write', 'billing.subscribe'],
+      ['billing_attach_subscription_invoices', 'write', 'billing.invoice.attach'],
       ['billing_record_usage', 'write', 'billing.meter'],
       ['billing_create_metric', 'write', 'billing.configure'], ['billing_create_plan', 'write', 'billing.configure'], ['billing_update_plan', 'write', 'billing.configure'],
       ['billing_archive_metric', 'write', 'billing.configure'], ['billing_archive_plan', 'write', 'billing.configure'],
       ['billing_set_plan_limits', 'write', 'billing.configure'], ['billing_set_subscription_limits', 'write', 'billing.configure'],
       ['billing_close_periods', 'write', 'billing.close'],
     ])
-    expect(composeTools(tools)).toHaveLength(19)
+    expect(composeTools(tools)).toHaveLength(21)
     expect(() => composeTools(tools, billingTools())).toThrow(/duplicate/)
   })
   it('permission names are the ones billing-service registers, with the access it registers for them', async () => {
@@ -97,9 +101,9 @@ describe('the tool set', () => {
 })
 
 describe('through a real MCP client', () => {
-  it('lists the nineteen tools; reads are hinted read-only, writes are not', async () => {
+  it('lists the twenty-one tools; reads are hinted read-only, writes are not', async () => {
     const t = (await (await session()).listTools()).tools
-    expect(t).toHaveLength(19)
+    expect(t).toHaveLength(21)
     expect(t.find((x) => x.name === 'billing_get_plan')!.annotations).toMatchObject({ readOnlyHint: true })
     for (const n of ['billing_create_subscription', 'billing_record_usage', 'billing_close_periods']) expect(t.find((x) => x.name === n)!.annotations, n).toMatchObject({ readOnlyHint: false })
     expect((t.find((x) => x.name === 'billing_create_subscription')!.inputSchema as { required?: string[] }).required).toEqual(['customer_id', 'plan_id'])
@@ -107,19 +111,45 @@ describe('through a real MCP client', () => {
 
   it('reads reach the client with what the model gave', async () => {
     const c = await session()
-    expect(out(await c.callTool({ name: 'billing_list_metrics', arguments: {} }))).toEqual({ metrics: [{ id: 'm1' }] })
-    expect(out(await c.callTool({ name: 'billing_list_plans', arguments: {} }))).toEqual({ plans: [{ id: 'p1' }] })
+    expect(out(await c.callTool({ name: 'billing_list_metrics', arguments: {} }))).toEqual({ metrics: [{ id: 'm1' }], next: null })
+    expect(out(await c.callTool({ name: 'billing_list_plans', arguments: {} }))).toEqual({ plans: [{ id: 'p1' }], next: null })
     await c.callTool({ name: 'billing_list_subscriptions', arguments: { status: 'active', customer: 'acme' } })
     await c.callTool({ name: 'billing_list_usage', arguments: { subscription_id: 's1', period: 5 } })
     await c.callTool({ name: 'billing_rate_subscription', arguments: { ref: 's1' } })
     await c.callTool({ name: 'billing_rate_subscription', arguments: { ref: 's1', period: 9 } })
     expect(calls).toEqual([
-      ['listMetrics', {}], ['listPlans', {}],
-      ['listSubscriptions', { status: 'active', customer: 'acme' }],
-      ['listUsage', { subscription_id: 's1', period: 5 }],
+      ['listMetrics', { limit: 100 }], ['listPlans', { limit: 100 }],
+      ['listSubscriptions', { status: 'active', customer: 'acme', limit: 100 }],
+      ['listUsage', { subscription_id: 's1', period: 5, limit: 100 }],
       ['rateSubscription', 's1', {}], ['rateSubscription', 's1', { period: 9 }],
     ])
     expect(await refused(c, 'billing_list_subscriptions', { status: 'open' })).toBeTruthy()
+  })
+
+  it('invoices page by cursor: `next` goes back in as `cursor`; a made-up one is refused', async () => {
+    const c = await session()
+    const first = out(await c.callTool({ name: 'billing_list_subscription_invoices', arguments: { ref: 's1', limit: 1, expand: true } }))
+    expect(first.invoices).toEqual([{ invoice_id: 'i1' }])
+    expect(out(await c.callTool({ name: 'billing_list_subscription_invoices', arguments: { ref: 's1', limit: 1, cursor: first.next } })).next).toBeNull()
+    expect(calls).toEqual([['listSubscriptionInvoices', 's1', { expand: 'invoice', limit: 1 }], ['listSubscriptionInvoices', 's1', { limit: 1, offset: 1 }]])
+    calls.length = 0
+    expect(out(await c.callTool({ name: 'billing_list_plans', arguments: { cursor: 'nonsense' } })).error).toBe('invalid_cursor')
+    expect(await refused(c, 'billing_list_plans', { limit: 501 })).toBeTruthy()
+    expect(await refused(c, 'billing_list_plans', { offset: 5 })).toBeTruthy()
+    expect(calls).toEqual([])
+  })
+
+  it('attach loops over the pairs; one refusal does not stop the rest', async () => {
+    const c = await session()
+    const r = out(await c.callTool({ name: 'billing_attach_subscription_invoices', arguments: { ref: 's1', invoices: [{ invoice_id: 'draft', period_start: 5 }, { invoice_id: 'i2', period_start: '2026-11-01' }] } }))
+    expect(r.attached).toEqual([{ invoice_id: 'i2', period_start: '2026-11-01', kind: 'attached' }])
+    expect(r.failed).toEqual([{ invoice_id: 'draft', period_start: 5, error: 'invoice_is_draft', message: 'A draft is not an invoice yet' }])
+    expect(calls).toHaveLength(2)
+    calls.length = 0
+    for (const bad of [{ ref: 's1', invoices: [] }, { ref: 's1', invoices: [{ invoice_id: 'i', period_start: 'November' }] }, { ref: 's1', invoices: [{ invoice_id: 'i', period_start: 5, period_end: 9 }] }]) {
+      expect(await refused(c, 'billing_attach_subscription_invoices', bad), JSON.stringify(bad)).toBeTruthy()
+    }
+    expect(calls).toEqual([])
   })
 
   it('get: a miss is a tool error carrying the service\'s code', async () => {
@@ -218,7 +248,7 @@ describe('through a real MCP client', () => {
     const c = await session()
     await c.callTool({ name: 'billing_list_metrics', arguments: {} }); await c.callTool({ name: 'billing_list_metrics', arguments: { include_archived: true } })
     await c.callTool({ name: 'billing_list_plans', arguments: {} }); await c.callTool({ name: 'billing_list_plans', arguments: { include_archived: true } })
-    expect(calls).toEqual([['listMetrics', {}], ['listMetrics', { include_archived: true }], ['listPlans', {}], ['listPlans', { include_archived: true }]])
+    expect(calls).toEqual([['listMetrics', { limit: 100 }], ['listMetrics', { include_archived: true, limit: 100 }], ['listPlans', { limit: 100 }], ['listPlans', { include_archived: true, limit: 100 }]])
   })
 
   it('charges: whole cents or an exact price per N units, never both and never neither; refused before the API', async () => {
@@ -250,7 +280,7 @@ describe('through a real MCP client', () => {
   it('a permission reader hides what the person may not do', async () => {
     const c = await session({ permissions: async () => ['billing.read', 'billing.meter'] })
     expect((await c.listTools()).tools.map((x) => x.name)).toEqual([
-      'billing_list_metrics', 'billing_list_plans', 'billing_get_plan', 'billing_list_subscriptions', 'billing_get_subscription', 'billing_list_usage', 'billing_rate_subscription', 'billing_record_usage',
+      'billing_list_metrics', 'billing_list_plans', 'billing_get_plan', 'billing_list_subscriptions', 'billing_get_subscription', 'billing_list_usage', 'billing_list_subscription_invoices', 'billing_rate_subscription', 'billing_record_usage',
     ])
   })
 })

@@ -7,6 +7,7 @@ import type {
   CreateMetricInput, UpdateMetricInput,
   CreatePlanInput, UpdatePlanInput,
   CreateSubscriptionInput, RecordUsageInput, ProviderSubscriptionState,
+  PageOptions, SubscriptionInvoice, ListSubscriptionInvoicesOptions, AttachInvoiceInput,
 } from './types.js'
 
 export type {
@@ -22,6 +23,7 @@ export type {
   MetricRow, PlanRow, SubscriptionRow, UsageRow, CloseRow,
   CreateMetricInput, UpdateMetricInput, CreatePlanInput, UpdatePlanInput,
   CreateSubscriptionInput, RecordUsageInput, ProviderSubscriptionState,
+  AttachmentRow, PageOptions, SubscriptionInvoice, ListSubscriptionInvoicesOptions, AttachInvoiceInput,
 } from './types.js'
 
 export interface BillingClientOptions {
@@ -52,6 +54,13 @@ export interface HttpClient {
   post<T>(path: string, body: unknown, headers?: Record<string, string>): Promise<T>
   patch<T>(path: string, body: unknown, headers?: Record<string, string>): Promise<T>
   del<T>(path: string, headers?: Record<string, string>): Promise<T>
+}
+
+/** `?a=1&b=2` from what is given; nothing for what is undefined. */
+function query(params: Record<string, string | number | boolean | undefined>): string {
+  const p = new URLSearchParams()
+  for (const [k, v] of Object.entries(params)) if (v !== undefined) p.set(k, String(v))
+  return p.size ? `?${p}` : ''
 }
 
 /** Typed HTTP client for billing-service (billing config: metrics + plans). */
@@ -113,9 +122,13 @@ export class BillingClient {
 
   // ── metrics ─────────────────────────────────────────────────────────────────
   /** Archived metrics are left out unless `include_archived`. */
-  async listMetrics(opts: { include_archived?: boolean } = {}): Promise<Metric[]> {
-    const q = opts.include_archived ? '?include_archived=true' : ''
-    return (await this.api<{ metrics: Metric[] }>('GET', `/metrics${q}`)).metrics.map(oldNamesOnMetric)
+  async listMetrics(opts: { include_archived?: boolean } & PageOptions = {}): Promise<Metric[]> {
+    return (await this.listMetricsPage(opts)).metrics
+  }
+  /** One page and `next_offset` (null on the last page): pass it back as `offset` to read on. */
+  async listMetricsPage(opts: { include_archived?: boolean } & PageOptions = {}): Promise<{ metrics: Metric[]; next_offset?: number | null }> {
+    const r = await this.api<{ metrics: Metric[]; next_offset?: number | null }>('GET', `/metrics${query({ include_archived: opts.include_archived || undefined, limit: opts.limit, offset: opts.offset })}`)
+    return { ...r, metrics: r.metrics.map(oldNamesOnMetric) }
   }
   async getMetric(ref: string): Promise<Metric> {
     return oldNamesOnMetric((await this.api<{ metric: Metric }>('GET', `/metrics/${ref}`)).metric)
@@ -139,9 +152,12 @@ export class BillingClient {
 
   // ── plans ───────────────────────────────────────────────────────────────────
   /** Archived plans are left out unless `include_archived`. */
-  async listPlans(opts: { include_archived?: boolean } = {}): Promise<Plan[]> {
-    const q = opts.include_archived ? '?include_archived=true' : ''
-    return (await this.api<{ plans: Plan[] }>('GET', `/plans${q}`)).plans.map(oldNamesOnPlan)
+  async listPlans(opts: { include_archived?: boolean } & PageOptions = {}): Promise<Plan[]> {
+    return (await this.listPlansPage(opts)).plans
+  }
+  async listPlansPage(opts: { include_archived?: boolean } & PageOptions = {}): Promise<{ plans: Plan[]; next_offset?: number | null }> {
+    const r = await this.api<{ plans: Plan[]; next_offset?: number | null }>('GET', `/plans${query({ include_archived: opts.include_archived || undefined, limit: opts.limit, offset: opts.offset })}`)
+    return { ...r, plans: r.plans.map(oldNamesOnPlan) }
   }
   async getPlan(ref: string): Promise<Plan> {
     return oldNamesOnPlan((await this.api<{ plan: Plan }>('GET', `/plans/${ref}`)).plan)
@@ -166,12 +182,25 @@ export class BillingClient {
 
   // ── subscriptions ─────────────────────────────────────────────────────────--
   /** `customer` takes any customers-service reference: id, short id, or your own external id. */
-  async listSubscriptions(opts: { status?: string; customer?: string } = {}): Promise<Subscription[]> {
-    const p = new URLSearchParams()
-    if (opts.status) p.set('status', opts.status)
-    if (opts.customer) p.set('customer', opts.customer)
-    const q = p.size ? `?${p}` : ''
-    return (await this.api<{ subscriptions: Subscription[] }>('GET', `/subscriptions${q}`)).subscriptions.map(oldNamesOnSubscription)
+  async listSubscriptions(opts: { status?: string; customer?: string } & PageOptions = {}): Promise<Subscription[]> {
+    return (await this.listSubscriptionsPage(opts)).subscriptions
+  }
+  async listSubscriptionsPage(opts: { status?: string; customer?: string } & PageOptions = {}): Promise<{ subscriptions: Subscription[]; next_offset?: number | null }> {
+    const r = await this.api<{ subscriptions: Subscription[]; next_offset?: number | null }>('GET', `/subscriptions${query({ status: opts.status || undefined, customer: opts.customer || undefined, limit: opts.limit, offset: opts.offset })}`)
+    return { ...r, subscriptions: r.subscriptions.map(oldNamesOnSubscription) }
+  }
+
+  // ── a subscription's invoices ─────────────────────────────────────────────--
+  /** The subscription's invoices, the newest period first. */
+  async listSubscriptionInvoices(ref: string, opts: ListSubscriptionInvoicesOptions = {}): Promise<SubscriptionInvoice[]> {
+    return (await this.listSubscriptionInvoicesPage(ref, opts)).invoices
+  }
+  listSubscriptionInvoicesPage(ref: string, opts: ListSubscriptionInvoicesOptions = {}): Promise<{ invoices: SubscriptionInvoice[]; next_offset?: number | null }> {
+    return this.api('GET', `/subscriptions/${ref}/invoices${query({ expand: opts.expand, limit: opts.limit, offset: opts.offset })}`)
+  }
+  /** Attach an invoice issued elsewhere to one of the subscription's periods; one invoice per period. */
+  async attachSubscriptionInvoice(ref: string, input: AttachInvoiceInput): Promise<SubscriptionInvoice> {
+    return (await this.api<{ invoice: SubscriptionInvoice }>('POST', `/subscriptions/${ref}/invoices`, input)).invoice
   }
 
   async getSubscription(ref: string): Promise<Subscription> {
@@ -208,12 +237,14 @@ export class BillingClient {
   async recordUsage(input: RecordUsageInput): Promise<Usage> {
     return oldNamesOnUsage((await this.api<{ usage: Usage }>('POST', '/usage', newNamesOnUsage(input))).usage)
   }
-  async listUsage(opts: { subscription_id?: string; period?: number; /** @deprecated Send `subscription_id`. */ subscriptionId?: string }): Promise<Usage[]> {
+  async listUsage(opts: { subscription_id?: string; period?: number; /** @deprecated Send `subscription_id`. */ subscriptionId?: string } & PageOptions): Promise<Usage[]> {
+    return (await this.listUsagePage(opts)).usage
+  }
+  async listUsagePage(opts: { subscription_id?: string; period?: number; /** @deprecated Send `subscription_id`. */ subscriptionId?: string } & PageOptions): Promise<{ usage: Usage[]; next_offset?: number | null }> {
     const subscription = opts.subscription_id ?? opts.subscriptionId // deprecated spelling
     if (!subscription) throw new Error('listUsage needs subscription_id')
-    const p = new URLSearchParams({ subscription })
-    if (opts.period !== undefined) p.set('period', String(opts.period))
-    return (await this.api<{ usage: Usage[] }>('GET', `/usage?${p.toString()}`)).usage.map(oldNamesOnUsage)
+    const r = await this.api<{ usage: Usage[]; next_offset?: number | null }>('GET', `/usage${query({ subscription, period: opts.period, limit: opts.limit, offset: opts.offset })}`)
+    return { ...r, usage: r.usage.map(oldNamesOnUsage) }
   }
   /** Preview what a subscription's period would bill (base + rated usage). No invoice. */
   async rateSubscription(ref: string, opts: { period?: number } = {}): Promise<PeriodRating> {

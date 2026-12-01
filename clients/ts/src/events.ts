@@ -177,6 +177,22 @@ export const CloseEvents = defineAggregate('close', {
     invoice_id: z.string(),
     total_cents: z.number().int(),
     currency: z.string(),
+    // Where the billed period ends (1.3.0); absent on earlier events.
+    period_end: z.number().int().optional(),
+    at: z.number().int(),
+  }),
+})
+
+// ── attachment (an invoice issued elsewhere, 1.3.0) ──────────────────────────
+// Stream sha256('attach:' + subscription_id + ':' + period): one attached invoice per subscription-period.
+export const AttachmentEvents = defineAggregate('attachment', {
+  PeriodInvoiceAttached: z.object({
+    subscription_id: z.string().min(1),
+    period: z.number().int(),
+    period_end: z.number().int(),
+    invoice_id: z.string().min(1),
+    total_cents: z.number().int(),
+    currency: z.string(),
     at: z.number().int(),
   }),
 })

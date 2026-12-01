@@ -149,7 +149,7 @@ describe('C. VAT on a subscription invoice', () => {
     const s = await backDated(40)
     await app.post('/api/close', { subscription_id: s.id })
     const body = invoicesRaised[0]!
-    expect(Object.keys(body).sort()).toEqual(['currency', 'customer_id', 'lines'])
+    expect(Object.keys(body).sort()).toEqual(['currency', 'customer_id', 'lines', 'metadata'])
     expect(JSON.stringify(body)).not.toMatch(/tax|vat|inclusive|exclusive|rate/i)
     // 50.00 base fee goes out as 5000 cents, unchanged
     expect(body.lines).toEqual([{ description: 'std base fee', quantity: 1, unit_price_cents: 5000 }])

@@ -2,6 +2,35 @@
 
 billing-service and `@baseworks/billing` are versioned together (one number, both packages).
 
+## 1.3.0 — 2026-12-01
+
+A subscription's invoices (tallyroll B1), the month-end clamp, and paged lists. Additive.
+
+### Added
+- `GET /subscriptions/:id/invoices`: `{ period_start, period_end, invoice_id, total_cents, currency, kind: 'close' | 'attached' }`, newest period first. `?expand=invoice`
+  adds `number`, `number_text` and `payment_status` from invoice-service with the request's token; a row it cannot answer for is marked `invoice_unavailable`.
+- `POST /subscriptions/:id/invoices` `{ invoice_id, period_start }` attaches an invoice issued elsewhere to a period (event `PeriodInvoiceAttached`). New permission
+  `billing.invoice.attach` (admin, write; refused to service tokens). `period_start` is epoch ms or a UTC date, of a period billing closed or the current one. The invoice
+  must exist, be neither draft nor void, and be the subscription's customer's. One invoice per period (`409 period_already_invoiced`). There is no detach.
+- The close raises no invoice for a period with an attached one (total 0, reason `invoice_attached`); the rating preview says `invoice_attached` and totals 0.
+- Invoices billing creates carry `metadata: { billing_subscription_id, billing_period_start }`.
+- `PeriodClosed` records `period_end`.
+- Paging: `limit` (1-500) and `offset` on `/metrics`, `/plans`, `/subscriptions`, `/usage` and a subscription's invoices, answering `next_offset`. Without them the
+  lists answer as before. Client: `limit`/`offset` options and `list…Page` methods.
+- MCP: `billing_list_subscription_invoices`, `billing_attach_subscription_invoices`; every `billing_list_*` tool takes `limit` and `cursor` and returns `next`.
+- CLI: `billing subscriptions invoices <ref> [--expand]`, `billing subscriptions attach <ref> <period_start=invoice...>`.
+
+### Fixed
+- **Month-end overflow**: a period starting Jan 31 ended Mar 3. It now ends on the month's last day, and the cycle returns to the day the subscription started
+  (Jan 31 → Feb 28 → Mar 31). A subscription that had already drifted stays on the day it is on. Months are counted in UTC.
+
+### Upgrade notes
+- Deploy billing-service before the MCP host takes this client: against an older service the list tools answer everything with `next: null`.
+- The new action `billing.invoice.attach` is registered with org-service at boot.
+- Two read models are new or wider (`attachments`, `closes.period_end`); closes written earlier show the end `setMonth` gave them.
+- Moved to 1.4.0: billing anchor and start date, included usage, the fee in advance, `product_id`, cancel at period end for invoice collection, the plan code rule.
+  Without a start date there are no periods from before billing knew the subscription, so an invoice for such a period cannot be attached yet.
+
 ## 1.2.1
 
 - `@baseworks/billing` takes `@baseworks/mcp` 0.3.0: every `billing_*` MCP tool refuses an unknown argument, top-level and nested,

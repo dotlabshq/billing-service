@@ -14,7 +14,7 @@
  * no tool.
  */
 import { z } from 'zod'
-import { defineTool, type McpTool } from '@baseworks/mcp'
+import { defineTool, encodeCursor, pageArgs, withPaging, type McpTool } from '@baseworks/mcp'
 import type { BillingClient } from './client.js'
 
 /** What `ctx.clients` must hold for these tools. */
@@ -36,6 +36,15 @@ const Limits = z.record(z.string().regex(/^[a-z][a-z0-9_]{0,31}$/), z.number().i
   .describe('Limits as data: { key: number } with free-form keys (lowercase letters, digits, underscore; start with a letter; at most 32 keys). A value is a non-negative integer, or null for unlimited. A key that is absent says nothing: the product decides. billing stores these and enforces nothing.')
 const Aggregation = z.enum(['count', 'sum', 'max']).describe('How readings of the metric combine over a period: count (the number of readings, quantity ignored), sum (their total) or max (the peak).')
 
+const PAGED = 'Paged: at most `limit` (default 100, max 500); when `next` is not null there is more: call again with the same filters and `cursor: next`.'
+/** The page a call asks for, as the client takes it. */
+function pageOf(a: { limit?: number | undefined; cursor?: string | undefined }): { limit: number; offset?: number } {
+  const { limit, offset } = pageArgs(a)
+  return { limit, ...(offset ? { offset } : {}) }
+}
+const nextOf = (next_offset: number | null | undefined) => (next_offset == null ? null : encodeCursor(next_offset))
+type PageArgs = { limit?: number; cursor?: string }
+
 export function billingTools(): McpTool<BillingMcpClients>[] {
   return [
     defineTool({
@@ -43,11 +52,14 @@ export function billingTools(): McpTool<BillingMcpClients>[] {
       title: 'List billable metrics',
       description:
         'Lists the organization\'s billable metrics: what can be metered and how its readings combine (`aggregation`: count, sum or max). A plan charges per unit of a metric, and usage is recorded against its `code`. ' +
-        'Archived metrics are left out unless `include_archived` is true. Returns `{ metrics }`, newest first. Read only.',
-      input: z.object({ include_archived: z.boolean().optional().describe('Also list archived metrics (each has `archived: true`).') }),
+        `Archived metrics are left out unless \`include_archived\` is true. Returns \`{ metrics, next }\`, newest first. ${PAGED} Read only.`,
+      input: z.object(withPaging(z, { include_archived: z.boolean().optional().describe('Also list archived metrics (each has `archived: true`).') })),
       access: 'read',
       permission: 'billing.read',
-      run: async (ctx: { clients: BillingMcpClients }, a: { include_archived?: boolean }) => ({ metrics: await ctx.clients.billing.listMetrics(a.include_archived ? { include_archived: true } : {}) }),
+      run: async (ctx: { clients: BillingMcpClients }, a: { include_archived?: boolean } & PageArgs) => {
+        const r = await ctx.clients.billing.listMetricsPage({ ...(a.include_archived ? { include_archived: true } : {}), ...pageOf(a) })
+        return { metrics: r.metrics, next: nextOf(r.next_offset) }
+      },
     }),
 
     defineTool({
@@ -55,11 +67,14 @@ export function billingTools(): McpTool<BillingMcpClients>[] {
       title: 'List plans',
       description:
         'Lists the organization\'s plans: each has a currency, a recurring base fee (`base_amount_cents`, 0 for usage-only) and `charges`, a per-unit price for each metered metric. Money is integer cents. ' +
-        'Each charge has `unit_price` (the exact price: `amount_cents` per `per_units` units) and `unit_amount_cents` (cents per one unit, rounded, for display). Archived plans are left out unless `include_archived` is true. A subscription is a customer on one of these. Each plan has `limits` ({ key: integer | null }, null = unlimited, `{}` when none; billing only stores them, the product enforces). Returns `{ plans }`. Read only.',
-      input: z.object({ include_archived: z.boolean().optional().describe('Also list archived plans (each has `archived: true`).') }),
+        'Each charge has `unit_price` (the exact price: `amount_cents` per `per_units` units) and `unit_amount_cents` (cents per one unit, rounded, for display). Archived plans are left out unless `include_archived` is true. A subscription is a customer on one of these. Each plan has `limits` ({ key: integer | null }, null = unlimited, `{}` when none; billing only stores them, the product enforces). Returns `{ plans, next }`. ' + `${PAGED} Read only.`,
+      input: z.object(withPaging(z, { include_archived: z.boolean().optional().describe('Also list archived plans (each has `archived: true`).') })),
       access: 'read',
       permission: 'billing.read',
-      run: async (ctx: { clients: BillingMcpClients }, a: { include_archived?: boolean }) => ({ plans: await ctx.clients.billing.listPlans(a.include_archived ? { include_archived: true } : {}) }),
+      run: async (ctx: { clients: BillingMcpClients }, a: { include_archived?: boolean } & PageArgs) => {
+        const r = await ctx.clients.billing.listPlansPage({ ...(a.include_archived ? { include_archived: true } : {}), ...pageOf(a) })
+        return { plans: r.plans, next: nextOf(r.next_offset) }
+      },
     }),
 
     defineTool({
@@ -77,16 +92,17 @@ export function billingTools(): McpTool<BillingMcpClients>[] {
       title: 'List subscriptions',
       description:
         'Lists subscriptions, newest first. Narrow with `status` (incomplete: waiting for a payment provider\'s first payment; active; past_due: the provider could not collect; canceled) or with `customer` to ask "what is this customer on". ' +
-        'Each has its plan, the current period (`current_period_start`, `current_period_end`, epoch milliseconds), who collects the money (`collection`: invoice at period close, or a payment provider) and, once ended, `ended_reason`. `limits` is what applies to the customer now: the plan\'s current limits with `limits_override` (set for this customer alone) winning per key; null is unlimited, an absent key is up to the product. Returns `{ subscriptions }`. Read only.',
-      input: z.object({
+        'Each has its plan, the current period (`current_period_start`, `current_period_end`, epoch milliseconds), who collects the money (`collection`: invoice at period close, or a payment provider) and, once ended, `ended_reason`. `limits` is what applies to the customer now: the plan\'s current limits with `limits_override` (set for this customer alone) winning per key; null is unlimited, an absent key is up to the product. Returns `{ subscriptions, next }`. ' + `${PAGED} Read only.`,
+      input: z.object(withPaging(z, {
         status: z.enum(['incomplete', 'active', 'past_due', 'canceled']).optional().describe('Only subscriptions in this status.'),
         customer: z.string().min(1).optional().describe('One customer: its id, short id or external id.'),
-      }),
+      })),
       access: 'read',
       permission: 'billing.read',
-      run: async (ctx: { clients: BillingMcpClients }, a: { status?: string; customer?: string }) => ({
-        subscriptions: await ctx.clients.billing.listSubscriptions({ ...(a.status ? { status: a.status } : {}), ...(a.customer ? { customer: a.customer } : {}) }),
-      }),
+      run: async (ctx: { clients: BillingMcpClients }, a: { status?: string; customer?: string } & PageArgs) => {
+        const r = await ctx.clients.billing.listSubscriptionsPage({ ...(a.status ? { status: a.status } : {}), ...(a.customer ? { customer: a.customer } : {}), ...pageOf(a) })
+        return { subscriptions: r.subscriptions, next: nextOf(r.next_offset) }
+      },
     }),
 
     defineTool({
@@ -104,23 +120,42 @@ export function billingTools(): McpTool<BillingMcpClients>[] {
       title: 'List recorded usage',
       description:
         'Lists the usage readings recorded against a subscription, newest first: the metric, the quantity, the period it belongs to and the `transaction_id` it was recorded under. ' +
-        'Give `period` (the period start, epoch milliseconds, as in the subscription\'s `current_period_start`) for one period only. Read only.',
-      input: z.object({
+        `Give \`period\` (the period start, epoch milliseconds, as in the subscription's \`current_period_start\`) for one period only. Returns \`{ usage, next }\`. ${PAGED} Read only.`,
+      input: z.object(withPaging(z, {
         subscription_id: REF,
         period: z.number().int().optional().describe('A period start in epoch milliseconds; omit for every period.'),
-      }),
+      })),
       access: 'read',
       permission: 'billing.read',
-      run: async (ctx: { clients: BillingMcpClients }, a: { subscription_id: string; period?: number }) => ({
-        usage: await ctx.clients.billing.listUsage({ subscription_id: a.subscription_id, ...(a.period !== undefined ? { period: a.period } : {}) }),
-      }),
+      run: async (ctx: { clients: BillingMcpClients }, a: { subscription_id: string; period?: number } & PageArgs) => {
+        const r = await ctx.clients.billing.listUsagePage({ subscription_id: a.subscription_id, ...(a.period !== undefined ? { period: a.period } : {}), ...pageOf(a) })
+        return { usage: r.usage, next: nextOf(r.next_offset) }
+      },
+    }),
+
+    defineTool({
+      name: 'billing_list_subscription_invoices',
+      title: 'List a subscription\'s invoices',
+      description:
+        'Lists the invoices of one subscription, the newest period first: `period_start`, `period_end` (epoch milliseconds), `invoice_id`, `total_cents`, `currency` and `kind` (`close`: raised by a period close; `attached`: issued elsewhere and attached). ' +
+        `With \`expand: true\` each also has the invoice's \`number\`, \`number_text\` and \`payment_status\` from the invoicing service; a row it could not be asked about says \`invoice_unavailable\`. Money is integer cents. Returns \`{ invoices, next }\`. ${PAGED} Read only.`,
+      input: z.object(withPaging(z, {
+        ref: REF,
+        expand: z.boolean().optional().describe('Also read each invoice\'s number and payment status.'),
+      })),
+      access: 'read',
+      permission: 'billing.read',
+      run: async (ctx: { clients: BillingMcpClients }, a: { ref: string; expand?: boolean } & PageArgs) => {
+        const r = await ctx.clients.billing.listSubscriptionInvoicesPage(a.ref, { ...(a.expand ? { expand: 'invoice' as const } : {}), ...pageOf(a) })
+        return { invoices: r.invoices, next: nextOf(r.next_offset) }
+      },
     }),
 
     defineTool({
       name: 'billing_rate_subscription',
       title: 'Preview what a period would bill',
       description:
-        'Rates a subscription\'s period without invoicing anything: the plan\'s base fee plus, for each charge, the metric\'s aggregated usage times its unit price. Returns the `lines` and `total_cents`. ' +
+        'Rates a subscription\'s period without invoicing anything: the plan\'s base fee plus, for each charge, the metric\'s aggregated usage times its unit price. Returns the `lines` and `total_cents`. A period with an attached invoice says `invoice_attached` and totals 0. ' +
         'Defaults to the current period; give `period` (a period start, epoch milliseconds) for another. Use it to answer "what will this customer be billed" before a close. Read only.',
       input: z.object({ ref: REF, period: z.number().int().optional().describe('A period start in epoch milliseconds; default the current period.') }),
       access: 'read',
@@ -175,6 +210,36 @@ export function billingTools(): McpTool<BillingMcpClients>[] {
       run: async (ctx: { clients: BillingMcpClients }, a: { ref: string; reason?: string }) => ({
         subscription: await ctx.clients.billing.cancelSubscription(a.ref, a.reason),
       }),
+    }),
+
+    defineTool({
+      name: 'billing_attach_subscription_invoices',
+      title: 'Attach invoices issued elsewhere',
+      description:
+        'Says which invoice, issued outside billing, belongs to which period of a subscription. WRITES, and there is no detach: show the user the pairs and ask them to confirm first. A period with an attached invoice is not invoiced again by the close. ' +
+        'Each invoice must exist (`invoice_not_found`), be finalized (`invoice_is_draft`, `invoice_void`) and be the subscription\'s customer\'s (`invoice_customer_mismatch`); a period holds one invoice (`period_already_invoiced`), and must be one billing knows: closed or current (`unknown_period`, which names them). ' +
+        'They are attached one at a time and a refused one does not stop the rest. Returns `{ attached, failed }`, each failed entry with its `error` and `message`.',
+      input: z.object({
+        ref: REF,
+        invoices: z.array(z.object({
+          invoice_id: z.string().min(1).describe('The invoice\'s id or short id (see invoice_list).'),
+          period_start: z.union([z.number().int(), z.string().regex(/^\d{4}-\d{2}-\d{2}$/)]).describe('The period: its start in epoch milliseconds, or the date (UTC) it starts on, YYYY-MM-DD.'),
+        })).min(1).max(50),
+      }),
+      access: 'write',
+      permission: 'billing.invoice.attach',
+      run: async (ctx: { clients: BillingMcpClients }, a: { ref: string; invoices: Array<{ invoice_id: string; period_start: number | string }> }) => {
+        const attached: unknown[] = []
+        const failed: Array<{ invoice_id: string; period_start: number | string; error: string; message: string }> = []
+        for (const one of a.invoices) {
+          try {
+            attached.push(await ctx.clients.billing.attachSubscriptionInvoice(a.ref, one))
+          } catch (e) {
+            failed.push({ ...one, error: (e as { code?: string }).code ?? 'error', message: (e as Error).message })
+          }
+        }
+        return { attached, failed }
+      },
     }),
 
     defineTool({
@@ -317,7 +382,7 @@ export function billingTools(): McpTool<BillingMcpClients>[] {
       title: 'Close periods and raise invoices',
       description:
         'Rates every subscription whose period has ended and raises and FINALIZES one invoice for each (invoice-service numbers it and it is owed). WRITES, and the invoices cannot be undone, only voided: ask the user to confirm first, and use billing_rate_subscription to show them what is due. ' +
-        'It is safe to run twice: a period is closed once, a second run skips it (`already_closed`). Subscriptions a payment provider collects are skipped. ' +
+        'It is safe to run twice: a period is closed once, a second run skips it (`already_closed`). A period with an attached invoice is closed without a new one (`invoice_attached`). Subscriptions a payment provider collects are skipped. ' +
         'Give `subscription_id` for one subscription only; `force` closes the current period before it ends (invoice only, the period does not roll). `due_at` is the invoices\' due date in epoch milliseconds. Returns `report` with `closed` and `skipped` entries.',
       input: z.object({
         subscription_id: REF.optional().describe('One subscription; omit for every one that is due.'),

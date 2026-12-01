@@ -164,3 +164,23 @@ describe('dtab billing close', () => {
     })
   })
 })
+
+describe('dtab billing subscriptions: invoices', () => {
+  const ROW = { period_start: 1_800_000_000_000, period_end: 1_802_678_400_000, invoice_id: 'inv_9', total_cents: 4200, currency: 'EUR', kind: 'attached' }
+  it('lists them', async () => {
+    mocks.mockGet('/subscriptions/s1/invoices', { invoices: [ROW] })
+    const r = await run(['billing', 'subscriptions', 'invoices', 's1'])
+    expect(r.exitCode).toBe(0)
+    expect(r.stdout).toContain('inv_9'); expect(r.stdout).toContain('attached'); expect(r.stdout).toContain('42.00 EUR')
+  })
+  it('attach sends one pair as the date it names', async () => {
+    const cap = mocks.mockPostCapture('/subscriptions/s1/invoices', { invoice: ROW })
+    const r = await run(['billing', 'subscriptions', 'attach', 's1', '2026-11-01=inv_9'])
+    expect(r.exitCode).toBe(0)
+    expect(cap.body).toEqual({ invoice_id: 'inv_9', period_start: '2026-11-01' })
+  })
+  it('refuses a pair it cannot read before sending anything', async () => {
+    const r = await run(['billing', 'subscriptions', 'attach', 's1', 'inv_9'])
+    expect(r.exitCode).not.toBe(0)
+  })
+})

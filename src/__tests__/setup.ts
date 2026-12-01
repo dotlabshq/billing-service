@@ -55,11 +55,22 @@ export function makeServiceToken(name = 'svc'): string {
 /** What a role is allowed by this service's manifest, the way org-service would answer. */
 const READ = ['billing.read']
 const MEMBER = [...READ, 'billing.subscribe', 'billing.meter']
-const ADMIN = [...MEMBER, 'billing.configure', 'billing.close']
+const ADMIN = [...MEMBER, 'billing.configure', 'billing.close', 'billing.invoice.attach']
 const BY_ROLE: Record<string, string[]> = { viewer: READ, member: MEMBER, admin: ADMIN, owner: ADMIN }
 
 /** Every invoice this service raised while a test ran (the body invoice-service received). */
-export const invoicesRaised: { customer_id: string; currency: string; lines: unknown[] }[] = []
+export const invoicesRaised: { customer_id: string; currency: string; lines: unknown[]; metadata?: Record<string, unknown> }[] = []
+
+export interface FakeInvoice {
+  id: string; status: string; customer_id: string; currency: string; total_cents: number
+  number: number | null; number_text: string | null; payment_status: string
+}
+/** The rest of invoice-service: what it holds, the organization's numbering settings, and whether it answers at all. */
+export const invoiceService = {
+  down: false,
+  numbering: null as { time_zone: string } | null,
+  book: new Map<string, FakeInvoice>(),
+}
 
 /** The body of every finalize call while a test ran. */
 export const finalizesSent: Record<string, unknown>[] = []
@@ -97,6 +108,9 @@ export function fakeOrgService(
 ) {
   invoicesRaised.length = 0
   finalizesSent.length = 0
+  invoiceService.down = false
+  invoiceService.numbering = null
+  invoiceService.book.clear()
   const realFetch = globalThis.fetch
   const answer = (body: unknown, status = 200) =>
     new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
@@ -106,6 +120,12 @@ export function fakeOrgService(
     if (url.startsWith('http://invoice.test')) {
       const h = new Headers(init?.headers)
       calls.invoices.push({ url, auth: h.get('authorization'), org: h.get('x-org-id') })
+      if (invoiceService.down) throw new TypeError('fetch failed')
+      if ((init?.method ?? 'GET') === 'GET') {
+        if (url.endsWith('/settings/numbering')) return answer({ numbering: invoiceService.numbering })
+        const held = invoiceService.book.get(decodeURIComponent(url.split('/invoices/')[1] ?? ''))
+        return held ? answer({ invoice: held }) : answer({ error: 'not_found' }, 404)
+      }
       // Raising an invoice is two calls: draft it, then finalize it. Only the
       // draft is a new invoice; counting both would make one close look like two.
       if (/\/invoices\/[^/]+\/finalize$/.test(url)) {
@@ -113,9 +133,11 @@ export function fakeOrgService(
         const n = invoicesRaised.length
         return answer({ invoice: { id: `inv_${n}`, short_id: `sh${n}`, number: n, status: 'finalized' } })
       }
-      const body = JSON.parse(String(init?.body ?? '{}')) as { customer_id: string; currency: string; lines: unknown[] }
+      const body = JSON.parse(String(init?.body ?? '{}')) as { customer_id: string; currency: string; lines: { quantity: number; unit_price_cents: number }[] }
       invoicesRaised.push(body)
       const n = invoicesRaised.length
+      const total_cents = body.lines.reduce((sum, l) => sum + Math.round(l.quantity * l.unit_price_cents), 0)
+      invoiceService.book.set(`inv_${n}`, { id: `inv_${n}`, status: 'finalized', customer_id: body.customer_id, currency: body.currency, total_cents, number: n, number_text: String(n), payment_status: 'unpaid' })
       return answer({ invoice: { id: `inv_${n}`, short_id: `sh${n}`, number: n, status: 'draft' } }, 201)
     }
     if (url.startsWith('http://customers.test')) {

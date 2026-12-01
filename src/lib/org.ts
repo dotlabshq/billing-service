@@ -38,6 +38,8 @@ export const BILLING_ACTIONS = {
   'billing.configure': { min_role: 'admin', access: 'write' },
   // Closing periods into invoices. Money is raised from it, so an administrator's too.
   'billing.close': { min_role: 'admin', access: 'write' },
+  // Saying an invoice issued elsewhere is a period's invoice: the close then raises none for it.
+  'billing.invoice.attach': { min_role: 'admin', access: 'write' },
 } as const
 
 export type BillingAction = keyof typeof BILLING_ACTIONS
