@@ -467,9 +467,12 @@ paths:
       tags: [subscriptions]
       summary: Move an invoice-collected subscription to another plan
       description: |
-        From the next close on, the period is rated at the new plan. The same
-        plan is a no-op. A provider-collected subscription changes plan at the
-        provider, which prorates and charges — never here.
+        An equal or higher base price applies at once: the next close rates the
+        whole period at it. A downgrade (a lower base price, or another currency)
+        waits for the period to end (`pending_plan_id`, `pending_plan_code`,
+        `pending_plan_at` on the subscription). The same plan is a no-op and
+        clears a waiting change. A provider-collected subscription changes plan
+        at the provider, which prorates and charges — never here.
       requestBody:
         required: true
         content:
@@ -479,11 +482,12 @@ paths:
               required: [plan_id]
               properties:
                 plan_id: { type: string, description: Plan id, short id or code }
+                effective: { type: string, enum: [now], description: "Apply a downgrade at once (billing.subscription.manage)" }
       responses:
         "200": { description: Changed }
         "403": { description: "Missing billing.subscribe / billing.meter (a viewer, a read-only credential) — a service token may" }
         "404": { description: No such subscription, or plan_not_found }
-        "409": { description: "already_canceled · managed_by_provider · conflict (retry)" }
+        "409": { description: "already_canceled · managed_by_provider · plan_archived · conflict (retry) · close_in_progress" }
 
   /subscriptions/{ref}/invoices:
     parameters:
@@ -795,6 +799,9 @@ components:
           allOf: [{ $ref: "#/components/schemas/Limits" }]
           description: What was set for this customer alone; `{}` when nothing was.
         billing_anchor_day: { type: [integer, "null"] }
+        pending_plan_id: { type: [string, "null"], description: "A downgrade waiting for the period to end" }
+        pending_plan_code: { type: [string, "null"] }
+        pending_plan_at: { type: [integer, "null"] }
         current_period_start: { type: integer }
         current_period_end: { type: integer }
         created_at: { type: integer }

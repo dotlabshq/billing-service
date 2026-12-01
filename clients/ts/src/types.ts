@@ -233,6 +233,10 @@ export interface SubscriptionRow {
   toggle_count: number | null
   /** When this subscription's cancel used the customer's withdrawal right. */
   withdrawn_at: number | null
+  /** A downgrade waiting for the period to end; '' or NULL when none. */
+  pending_plan_id: string | null
+  pending_plan_code: string | null
+  pending_plan_at: number | null
   current_period_start: number
   current_period_end: number
   started_at: number
@@ -264,6 +268,10 @@ export interface SubscriptionDto {
   limits_override: Limits
   /** The day of the month its periods start on (1-31, UTC), when created with one; a shorter month clamps to its last day. */
   billing_anchor_day: number | null
+  /** A downgrade waiting for the current period to end: the plan it moves to then, and when. Null when none. */
+  pending_plan_id: string | null
+  pending_plan_code: string | null
+  pending_plan_at: number | null
   current_period_start: number
   current_period_end: number
   started_at: number
@@ -564,6 +572,11 @@ export interface AttachInvoiceInput {
   invoice_id: string
   /** The period it covers (closed, current, or up to 60 months before the first): its start in epoch ms, or a date (UTC) inside it, `YYYY-MM-DD`. */
   period_start: number | string
+}
+
+export interface ChangePlanOptions {
+  /** Apply a downgrade at once instead of at the period's end (`billing.subscription.manage`). */
+  effective?: 'now'
 }
 
 export interface CancelSubscriptionOptions {

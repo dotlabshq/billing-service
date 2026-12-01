@@ -383,6 +383,7 @@ export function createStore(fb: FoldBase, policy: CancelPolicy = DEFAULT_POLICY)
     cancel_at_period_end: !!r.cancel_at_period_end, ended_reason: r.ended_reason || null,
     limits: { ...plan_limits, ...parseLimits(r.limits_override) }, limits_override: parseLimits(r.limits_override),
     billing_anchor_day: r.billing_anchor_day ?? null,
+    pending_plan_id: r.pending_plan_id || null, pending_plan_code: r.pending_plan_code || null, pending_plan_at: r.pending_plan_id ? r.pending_plan_at : null,
     current_period_start: r.current_period_start, current_period_end: r.current_period_end,
     started_at: r.started_at, created_at: r.created_at, updated_at: r.updated_at,
   })
@@ -541,21 +542,24 @@ export function createStore(fb: FoldBase, policy: CancelPolicy = DEFAULT_POLICY)
     let warning: string | undefined
     if (collection === 'invoice' && plan.bill_base === 'advance') {
       try {
-        await invoiceFirstFee(org_id, (await subRowByRef(org_id, id))!, plan, audit, invoicer)
+        const made = (await subRowByRef(org_id, id))!
+        const { current_period_start: start, current_period_end: end } = made
+        await invoiceFee(org_id, made, plan, { start, end, part: shortPeriod(made, start, end) }, audit, invoicer)
       } catch (e) {
         warning = `The subscription was created, but its first fee was not invoiced (${(e as Error).message}). The first period close will invoice it.`
       }
     }
     return { subscription: (await getSubscription(org_id, id))!, ...(warning ? { warning } : {}) }
   }
-  async function invoiceFirstFee(org_id: string, sub: SubscriptionRow, plan: Plan, audit: Audit, invoicer: Invoicer): Promise<void> {
-    const start = sub.current_period_start, end = sub.current_period_end
-    const part = shortPeriod(sub, start, end)
+  /** A period's advance fee on an invoice of its own, with its marker: a first fee, or one in a new currency. */
+  async function invoiceFee(org_id: string, sub: SubscriptionRow, plan: Plan, period: { start: number; end: number; part: { days: number; of_days: number } | null; due_at?: number }, audit: Audit, invoicer: Invoicer): Promise<void> {
+    const { start, end, part } = period
     const cents = prorate(plan.base_amount_cents, part)
     if (cents <= 0) return
     const inv = await invoicer({
       customer_id: sub.customer_id, currency: plan.currency, lines: [advanceLine(plan, cents, start, end, part)],
       metadata: { billing_subscription_id: sub.id, billing_period_start: start },
+      ...(period.due_at !== undefined ? { due_at: period.due_at } : {}),
     })
     const { fees } = scoped(org_id)
     await fees.emit(periodStreamId('fee', sub.id, start), 0, 'FeeInvoiced', { subscription_id: sub.id, period: start, period_end: end, invoice_id: inv.id, total_cents: cents, currency: plan.currency, at: Date.now() }, audit)
@@ -813,14 +817,17 @@ export function createStore(fb: FoldBase, policy: CancelPolicy = DEFAULT_POLICY)
     const base_amount_cents = opts.waive_fee || invoice_attached || (await feeInvoiced(org_id, sub.id, period)) ? 0 : prorate(plan.base_amount_cents, proration)
     // The next period's fee, in advance: only for a subscription that goes on.
     const goesOn = !opts.last && opts.until === undefined && current && collectionOf(sub) === 'invoice' && statusOf(sub) === 'active' && !sub.cancel_at_period_end
-    const advance_fee_cents = goesOn && plan.bill_base === 'advance' ? plan.base_amount_cents : 0
+    // The next period is on the plan waiting to take over, if one is. In another currency its fee cannot be on this
+    // invoice: the close raises it on its own when the period rolls.
+    const next = (goesOn ? await pendingPlan(org_id, sub) : null) ?? plan
+    const advance_fee_cents = goesOn && next.bill_base === 'advance' && next.currency === plan.currency ? next.base_amount_cents : 0
     const overage = invoice_attached ? 0 : lines.reduce((s, l) => s + l.overage_cents, 0)
     return {
       subscription_id: sub.id, plan_code: plan.code, currency: plan.currency,
       period, period_start: sub.current_period_start, period_end: sub.current_period_end,
       base_amount_cents, lines, total_cents: base_amount_cents + overage + advance_fee_cents,
       included_usage_cents: plan.included_usage_cents, covered_cents: lines.reduce((s, l) => s + l.covered_cents, 0),
-      advance_fee_cents, proration, invoice_attached, end,
+      advance_fee_cents, proration, invoice_attached, end, next,
     }
   }
   type Computed = Awaited<ReturnType<typeof computePeriod>>
@@ -831,7 +838,7 @@ export function createStore(fb: FoldBase, policy: CancelPolicy = DEFAULT_POLICY)
     if (!sub) throw new StoreError(404, 'subscription_not_found', `Subscription not found: ${ref}`)
     const plan = await getPlan(org_id, sub.plan_id)
     if (!plan) throw new StoreError(404, 'plan_not_found', `Plan not found: ${sub.plan_id}`)
-    const { end: _end, ...rating } = await computePeriod(org_id, sub, plan, opts.period ?? sub.current_period_start)
+    const { end: _end, next: _next, ...rating } = await computePeriod(org_id, sub, plan, opts.period ?? sub.current_period_start)
     return rating
   }
 
@@ -856,7 +863,7 @@ export function createStore(fb: FoldBase, policy: CancelPolicy = DEFAULT_POLICY)
       // with the exact price in its text.
       out.push({ description: `${label}${included ? ' usage above the included' : ''} @ ${l.unit_price_text}`, quantity: 1, unit_price_cents: l.overage_cents, ...product(l.product_id) })
     }
-    if (r.advance_fee_cents > 0) out.push(advanceLine(plan, r.advance_fee_cents, r.end, periodEndFrom(sub, r.end), null))
+    if (r.advance_fee_cents > 0) out.push(advanceLine(r.next, r.advance_fee_cents, r.end, periodEndFrom(sub, r.end), null))
     return out
   }
   /** What the close records per metric. */
@@ -930,7 +937,7 @@ export function createStore(fb: FoldBase, policy: CancelPolicy = DEFAULT_POLICY)
    * changes plan at the provider (which prorates and charges), never here —
    * otherwise a free subscription could be "changed" to a paid plan unpaid.
    */
-  async function changePlan(org_id: string, ref: string, plan_ref: string, audit: Audit): Promise<Subscription> {
+  async function changePlan(org_id: string, ref: string, plan_ref: string, opts: { effective?: 'now' | undefined; caller: Caller }, audit: Audit): Promise<Subscription> {
     const row = await subRowByRef(org_id, ref); if (!row) throw new StoreError(404, 'not_found')
     if (statusOf(row) === 'canceled') throw new StoreError(409, 'already_canceled', 'Subscription is canceled')
     if ((row.collection ?? 'invoice') === 'provider') {
@@ -940,15 +947,38 @@ export function createStore(fb: FoldBase, policy: CancelPolicy = DEFAULT_POLICY)
     const plan = await getPlan(org_id, plan_ref)
     if (!plan) throw new StoreError(404, 'plan_not_found', `Plan not found: ${plan_ref}`)
     if (plan.archived && plan.id !== row.plan_id) throw new StoreError(409, 'plan_archived', `Plan '${plan.code}' is archived: a subscription cannot be moved onto it`)
-    if (plan.id === row.plan_id) return (await getSubscription(org_id, row.id))!
     const { subscriptions, version } = scoped(org_id)
-    await subscriptions.emit(row.id, await version(row.id), 'SubscriptionPlanChanged', {
-      plan_id: plan.id, plan_code: plan.code, currency: plan.currency, at: Date.now(),
-    }, audit).catch((e: unknown) => {
-      if (e instanceof FoldBaseError && e.status === 409) throw new StoreError(409, 'conflict', 'Subscription changed concurrently — retry')
-      throw e
+    const emit = async (type: string, payload: Record<string, unknown>) => {
+      await subscriptions.emit(row.id, await version(row.id), type as never, { ...payload, at: Date.now() } as never, audit).catch((e: unknown) => {
+        if (e instanceof FoldBaseError && e.status === 409) throw new StoreError(409, 'conflict', 'Subscription changed concurrently — retry')
+        throw e
+      })
+    }
+    const setPending = (p: Plan | null) => emit('SubscriptionPendingPlanSet', {
+      pending_plan_id: p?.id ?? '', pending_plan_code: p?.code ?? '', pending_plan_at: p ? row.current_period_end : 0,
     })
+    if (plan.id === row.plan_id) {
+      if (row.pending_plan_id) await setPending(null) // changing back to what it is on: nothing is waiting any more
+      return (await getSubscription(org_id, row.id))!
+    }
+    // A downgrade waits for the period to end, so that period is not priced at the cheaper plan: a lower base price, or
+    // another currency, which cannot be compared.
+    const current = await getPlan(org_id, row.plan_id)
+    const downgrade = !!current && (plan.currency !== current.currency || plan.base_amount_cents < current.base_amount_cents)
+    if (downgrade && opts.effective === 'now' && !opts.caller.admin) {
+      throw new StoreError(403, 'forbidden', 'An administrator applies a downgrade at once; without effective it waits for the period to end',
+        { permission: 'billing.subscription.manage' })
+    }
+    if (downgrade && opts.effective !== 'now') {
+      if (row.pending_plan_id !== plan.id) await setPending(plan)
+    } else {
+      await emit('SubscriptionPlanChanged', { plan_id: plan.id, plan_code: plan.code, currency: plan.currency })
+    }
     return (await getSubscription(org_id, row.id))!
+  }
+  /** The plan waiting to take over at the period's end, if one is. */
+  async function pendingPlan(org_id: string, sub: SubscriptionRow): Promise<Plan | null> {
+    return sub.pending_plan_id ? getPlan(org_id, sub.pending_plan_id) : null
   }
 
   // ── period close (ADR-011 §3) ─────────────────────────────────────────────--
@@ -1006,13 +1036,21 @@ export function createStore(fb: FoldBase, policy: CancelPolicy = DEFAULT_POLICY)
     }
     return { invoice_id: invoice_id || null, invoice_number, raced }
   }
-  /** Move a subscription whose current period has ended on: to the next period, or to its end if it asked for that. */
-  async function rollOrEnd(org_id: string, sub: SubscriptionRow, audit: Audit): Promise<void> {
+  /**
+   * Move a subscription whose current period has ended on: to its end if it asked for that, else to the next period, on
+   * the plan that was waiting if one was. The plan goes first: a run that stopped in between finds nothing waiting and
+   * only rolls.
+   */
+  async function rollOrEnd(org_id: string, closed: SubscriptionRow, audit: Audit): Promise<void> {
     const { subscriptions, version } = scoped(org_id)
+    const sub = (await subRowByRef(org_id, closed.id))!
+    if (sub.current_period_start !== closed.current_period_start) return // already moved on
     try {
       if (sub.cancel_at_period_end) {
         await subscriptions.emit(sub.id, await version(sub.id), 'SubscriptionCanceled', { reason: sub.cancel_reason || 'canceled_at_period_end', at: Date.now() }, audit)
       } else {
+        const next = await pendingPlan(org_id, sub)
+        if (next) await subscriptions.emit(sub.id, await version(sub.id), 'SubscriptionPlanChanged', { plan_id: next.id, plan_code: next.code, currency: next.currency, at: Date.now() }, audit)
         await subscriptions.emit(sub.id, await version(sub.id), 'SubscriptionPeriodRolled', { current_period_start: sub.current_period_end, current_period_end: periodEndFrom(sub, sub.current_period_end), at: Date.now() }, audit)
       }
     } catch (e) {
@@ -1024,7 +1062,7 @@ export function createStore(fb: FoldBase, policy: CancelPolicy = DEFAULT_POLICY)
    * first (nothing in advance for what follows). A period already closed (a forced close) stays as it was.
    */
   async function closeForCancel(org_id: string, row: SubscriptionRow, o: { waive_fee: boolean }, audit: Audit, invoicer: Invoicer): Promise<void> {
-    const plan = await getPlan(org_id, row.plan_id)
+    let plan = await getPlan(org_id, row.plan_id)
     if (!plan) return // nothing to rate it with (a plan deleted before 1.2.0): it can still be ended
     const closed = (sub: SubscriptionRow) => rowById(org_id, 'closes', periodStreamId('close', sub.id, sub.current_period_start))
     let sub = row
@@ -1039,10 +1077,20 @@ export function createStore(fb: FoldBase, policy: CancelPolicy = DEFAULT_POLICY)
       const next = (await subRowByRef(org_id, sub.id))!
       if (next.current_period_start === sub.current_period_start) throw new StoreError(409, 'conflict', 'Subscription changed concurrently — retry')
       sub = next
+      plan = (await getPlan(org_id, sub.plan_id)) ?? plan // a waiting plan may have taken over
     }
     if (await closed(sub)) return
     const r = await computePeriod(org_id, sub, plan, sub.current_period_start, { until: now, waive_fee: o.waive_fee })
     await invoicePeriod(org_id, sub, plan, r, { period_end: Math.max(sub.current_period_start, now) }, audit, invoicer)
+  }
+  /** The next period's advance fee when the plan taking over bills in another currency: it could not be on the close. */
+  async function invoiceNewCurrencyFee(org_id: string, sub: SubscriptionRow, due_at: number | undefined, audit: Audit, invoicer: Invoicer): Promise<void> {
+    if (sub.cancel_at_period_end) return
+    const next = await pendingPlan(org_id, sub)
+    if (!next || next.bill_base !== 'advance' || next.currency === sub.currency) return
+    const start = sub.current_period_end
+    if (await feeInvoiced(org_id, sub.id, start)) return
+    await invoiceFee(org_id, sub, next, { start, end: periodEndFrom(sub, start), part: null, ...(due_at !== undefined ? { due_at } : {}) }, audit, invoicer)
   }
   /** Close one subscription's current period: rate → invoice → marker → roll. Each
    *  step is guarded so a re-run (or a resumed crash) converges to one invoice. */
@@ -1072,7 +1120,10 @@ export function createStore(fb: FoldBase, policy: CancelPolicy = DEFAULT_POLICY)
     // advance, so a repeat force hits the existing marker and skips (no second invoice,
     // no double month-jump). A naturally-due period (end ≤ now) still rolls, and the
     // resumable-crash case (marker committed, roll didn't) re-rolls on the next run.
-    if (sub.current_period_end <= opts.as_of && statusOf(sub) === 'active') await rollOrEnd(org_id, sub, audit)
+    if (sub.current_period_end <= opts.as_of && statusOf(sub) === 'active') {
+      await invoiceNewCurrencyFee(org_id, sub, opts.due_at, audit, invoicer)
+      await rollOrEnd(org_id, sub, audit)
+    }
     return { subscription_id: sub.id, subscription_short_id: sub.short_id, period, invoice_id, invoice_number, total_cents, currency, status: wasClosed ? 'skipped' : 'closed', ...(wasClosed ? { reason: 'already_closed' } : attached ? { reason: 'invoice_attached' } : {}) }
   }
   /** Walk due active subscriptions and close each period. Idempotent + resumable. */

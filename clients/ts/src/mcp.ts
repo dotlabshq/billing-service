@@ -199,13 +199,15 @@ export function billingTools(): McpTool<BillingMcpClients>[] {
       name: 'billing_change_plan',
       title: 'Move a subscription to another plan',
       description:
-        'Moves an invoice-collected subscription to another plan: from the next close on, the period is rated at the new plan. WRITES. ' +
+        'Moves an invoice-collected subscription to another plan and returns it. WRITES. A plan with an equal or higher base price applies at once (no proration: the next close rates the whole period at it). ' +
+        'A DOWNGRADE (a lower base price, or another currency) waits: the current period stays on the old plan, and `pending_plan_code` and `pending_plan_at` say what it moves to and when. Another change replaces it, changing back to the current plan clears it, and a cancel at period end wins over it. ' +
+        '`effective: "now"` applies a downgrade at once and needs `billing.subscription.manage` (`forbidden`). ' +
         'A subscription a payment provider collects changes plan at the provider, never here: it is refused with `managed_by_provider`. A canceled one is refused with `already_canceled`.',
-      input: z.object({ ref: REF, plan_id: plan_ref }),
+      input: z.object({ ref: REF, plan_id: plan_ref, effective: z.enum(['now']).optional().describe('Apply a downgrade at once instead of at the period end (administrators).') }),
       access: 'write',
       permission: 'billing.subscribe',
-      run: async (ctx: { clients: BillingMcpClients }, a: { ref: string; plan_id: string }) => ({
-        subscription: await ctx.clients.billing.changeSubscriptionPlan(a.ref, a.plan_id),
+      run: async (ctx: { clients: BillingMcpClients }, a: { ref: string; plan_id: string; effective?: 'now' }) => ({
+        subscription: await ctx.clients.billing.changeSubscriptionPlan(a.ref, a.plan_id, a.effective ? { effective: a.effective } : {}),
       }),
     }),
 

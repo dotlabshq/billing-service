@@ -150,7 +150,8 @@ dtab billing subs cancel <sub-ref> --reason "downgraded"
 periods start on. A plan may include usage (`--included 5.00`), bill its fee when a period opens (`--bill-base advance`) and
 name catalog products (`--product`, `--charge-product`). `subs cancel <ref> --at-period-end` ends it with the period; a plain
 cancel invoices the days used, except in the first 14 days (the withdrawal window), where no fee is charged and a fee paid
-in advance is listed under `billing refunds ls`. `subs resume <ref>` undoes a cancel at period end. Dates are UTC. See the
+in advance is listed under `billing refunds ls`. `subs resume <ref>` undoes a cancel at period end. `subs plan <ref> <plan>` to a cheaper plan waits for the period to end
+(`--now` for an administrator). Dates are UTC. See the
 [README](../README.md).
 
 ## 4. Usage — record what they consumed

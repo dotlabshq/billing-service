@@ -8,7 +8,7 @@ import type {
   CreatePlanInput, UpdatePlanInput,
   CreateSubscriptionInput, RecordUsageInput, ProviderSubscriptionState,
   PageOptions, SubscriptionInvoice, ListSubscriptionInvoicesOptions, AttachInvoiceInput, CancelSubscriptionOptions, CreatedSubscription,
-  Refund, ListRefundsOptions,
+  Refund, ListRefundsOptions, ChangePlanOptions,
 } from './types.js'
 
 export type {
@@ -26,7 +26,7 @@ export type {
   CreateSubscriptionInput, RecordUsageInput, ProviderSubscriptionState,
   AttachmentRow, PageOptions, SubscriptionInvoice, ListSubscriptionInvoicesOptions, AttachInvoiceInput,
   BillBase, CoveredUsage, FeeRow, CancelSubscriptionOptions, CreatedSubscription,
-  Refund, RefundRow, RefundStatus, RefundReason, ListRefundsOptions,
+  Refund, RefundRow, RefundStatus, RefundReason, ListRefundsOptions, ChangePlanOptions,
 } from './types.js'
 
 export interface BillingClientOptions {
@@ -246,9 +246,13 @@ export class BillingClient {
   async setSubscriptionLimits(ref: string, limits_override: Limits | null): Promise<Subscription> {
     return oldNamesOnSubscription((await this.api<{ subscription: Subscription }>('PATCH', `/subscriptions/${ref}`, { limits_override })).subscription)
   }
-  /** Move an invoice-collected subscription to another plan (id / short id / code). */
-  async changeSubscriptionPlan(ref: string, plan_id: string): Promise<Subscription> {
-    return oldNamesOnSubscription((await this.api<{ subscription: Subscription }>('POST', `/subscriptions/${ref}/plan`, { plan_id })).subscription)
+  /**
+   * Move an invoice-collected subscription to another plan (id / short id / code). A downgrade (a lower base price, or
+   * another currency) waits for the period to end: the answer's `pending_plan_*` say so.
+   */
+  async changeSubscriptionPlan(ref: string, plan_id: string, opts: ChangePlanOptions = {}): Promise<Subscription> {
+    const body = { plan_id, ...(opts.effective ? { effective: opts.effective } : {}) }
+    return oldNamesOnSubscription((await this.api<{ subscription: Subscription }>('POST', `/subscriptions/${ref}/plan`, body)).subscription)
   }
   /**
    * Report a payment provider's current state of a subscription (service

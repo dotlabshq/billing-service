@@ -29,6 +29,15 @@ describe('the client', () => {
     }) as unknown as typeof fetch,
   })
 
+  it('changes a plan, with effective only when asked', async () => {
+    seen.length = 0
+    answer = { subscription: SUB }
+    await client.changeSubscriptionPlan('s1', 'free')
+    await client.changeSubscriptionPlan('s1', 'free', { effective: 'now' })
+    expect(seen).toEqual([['POST', '/subscriptions/s1/plan', { plan_id: 'free' }], ['POST', '/subscriptions/s1/plan', { plan_id: 'free', effective: 'now' }]])
+    seen.length = 0
+  })
+
   it('resumes, lists refunds with their filter and page, and settles with a note', async () => {
     seen.length = 0
     answer = { subscription: SUB }
@@ -71,6 +80,7 @@ describe('the MCP tools', () => {
     createPlan: async (a: unknown) => { calls.push(['createPlan', a]); return { id: 'p9' } },
     updatePlan: async (...a: unknown[]) => { calls.push(['updatePlan', ...a]); return { id: 'p9' } },
     resumeSubscription: async (...a: unknown[]) => { calls.push(['resumeSubscription', ...a]); return { id: 's1' } },
+    changeSubscriptionPlan: async (...a: unknown[]) => { calls.push(['changeSubscriptionPlan', ...a]); return { id: 's1' } },
     listRefundsPage: async (...a: unknown[]) => { calls.push(['listRefunds', ...a]); return { refunds: [REFUND], next_offset: null } },
     settleRefund: async (...a: unknown[]) => { calls.push(['settleRefund', ...a]); return { ...REFUND, status: 'settled' } },
   }
@@ -116,6 +126,16 @@ describe('the MCP tools', () => {
     ] as const) {
       expect(await refused(c, name, bad), `${name} ${JSON.stringify(bad)}`).toBe(true)
     }
+    expect(calls).toEqual([])
+  })
+
+  it('change_plan passes effective only when given, and takes no other value', async () => {
+    const c = await session()
+    await c.callTool({ name: 'billing_change_plan', arguments: { ref: 's1', plan_id: 'free' } })
+    await c.callTool({ name: 'billing_change_plan', arguments: { ref: 's1', plan_id: 'free', effective: 'now' } })
+    expect(calls).toEqual([['changeSubscriptionPlan', 's1', 'free', {}], ['changeSubscriptionPlan', 's1', 'free', { effective: 'now' }]])
+    calls.length = 0
+    for (const bad of [{ effective: 'period_end' }, { effective: true }, { when: 'now' }]) expect(await refused(c, 'billing_change_plan', { ref: 's1', plan_id: 'p', ...bad }), JSON.stringify(bad)).toBe(true)
     expect(calls).toEqual([])
   })
 
@@ -181,6 +201,16 @@ describe('the CLI', () => {
     const r = await run(['billing', 'subscriptions', 'create', '--customer', 'c1', '--plan', 'hobby', ...flags])
     expect(r.exitCode).toBe(0)
     expect(cap.body).toEqual({ customer_id: 'c1', plan_id: 'hobby', ...sent })
+  })
+  it('subscriptions plan says a downgrade waits; --now asks for it at once', async () => {
+    const waiting = mocks.mockPostCapture('/subscriptions/s1/plan', { subscription: { ...SUB, pending_plan_code: 'free', pending_plan_at: 1_800_000_000_000 } }, 200)
+    const r = await run(['billing', 'subscriptions', 'plan', 's1', 'free'])
+    expect(r.exitCode).toBe(0)
+    expect(waiting.body).toEqual({ plan_id: 'free' })
+    expect(r.stdout).toContain('stays on hobby'); expect(r.stdout).toContain('free')
+    const now = mocks.mockPostCapture('/subscriptions/s1/plan', { subscription: SUB }, 200)
+    expect((await run(['billing', 'subscriptions', 'plan', 's1', 'free', '--now'])).exitCode).toBe(0)
+    expect(now.body).toEqual({ plan_id: 'free', effective: 'now' })
   })
   it('resume, refunds ls and settle', async () => {
     const resumed = mocks.mockPostCapture('/subscriptions/s1/resume', { subscription: SUB }, 200)

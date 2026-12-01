@@ -21,7 +21,7 @@ const fake = {
   listUsagePage: rec('listUsage', { usage: [{ id: 'u1' }] }),
   rateSubscription: rec('rateSubscription', { total_cents: 5200 }),
   createSubscription: async (a: unknown) => { calls.push(['createSubscription', a]); return { id: 'new', ...(a as object) } },
-  changeSubscriptionPlan: async (ref: string, plan: string) => { calls.push(['changeSubscriptionPlan', ref, plan]); return { id: ref, plan_id: plan } },
+  changeSubscriptionPlan: async (ref: string, plan: string, o: unknown) => { calls.push(['changeSubscriptionPlan', ref, plan, o]); return { id: ref, plan_id: plan } },
   cancelSubscription: async (ref: string, reason?: string) => { calls.push(['cancelSubscription', ref, reason]); return { id: ref, status: 'canceled' } },
   recordUsage: async (a: unknown) => { calls.push(['recordUsage', a]); return { id: 'u9', ...(a as object) } },
   createMetric: async (a: unknown) => { calls.push(['createMetric', a]); return { id: 'm9', ...(a as object) } },
@@ -209,7 +209,7 @@ describe('through a real MCP client', () => {
     await c.callTool({ name: 'billing_cancel_subscription', arguments: { ref: 's1', reason: 'asked' } })
     expect(calls).toEqual([
       ['createSubscription', { customer_id: 'cus_1', plan_id: 'pro', collection: 'provider' }],
-      ['changeSubscriptionPlan', 's1', 'team'], ['cancelSubscription', 's1', 'asked'],
+      ['changeSubscriptionPlan', 's1', 'team', {}], ['cancelSubscription', 's1', 'asked'],
     ])
     calls.length = 0
     for (const [name, bad] of [['billing_create_subscription', {}], ['billing_create_subscription', { customer_id: '', plan_id: 'p' }], ['billing_create_subscription', { customer_id: 'c', plan_id: 'p', collection: 'barter' }], ['billing_change_plan', { ref: 's1' }]] as const) {

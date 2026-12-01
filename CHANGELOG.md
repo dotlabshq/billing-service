@@ -35,6 +35,11 @@ change** (see Changed).
 - **An immediate cancel of an invoice-collected subscription now invoices**: the current period up to today (fee by days,
   plus usage; no fee inside the withdrawal window), after any ended period never closed. If the invoice cannot be raised
   nothing is canceled (`502 invoice_failed`). It takes the close's lock (`409 close_in_progress`).
+- **A downgrade waits for the period to end** (invoice collection): a plan with a lower base price, or another currency,
+  is kept as `pending_plan_id` / `pending_plan_code` / `pending_plan_at` and applied when the period rolls; the current
+  period is rated, limited and invoiced on the old plan. Equal or higher applies at once, as before.
+  `effective: 'now'` (`billing.subscription.manage`; CLI `--now`) applies a downgrade at once. The change now takes the
+  close's lock (`409 close_in_progress`). Event `SubscriptionPendingPlanSet`.
 - **Cancelling at once is a member's only inside the withdrawal window**; later, or inside the cooldown, it takes
   `billing.subscription.manage` (`403`). A service token counts as a member. Provider-collected subscriptions are unchanged.
 - **New plan codes are checked**: `^[a-z0-9][a-z0-9_-]{1,39}$` and not shaped like a short id (`400 bad_code`). Existing

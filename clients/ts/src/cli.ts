@@ -202,6 +202,7 @@ type SubRow = {
   current_period_start: number; current_period_end: number
   collection?: string; provider?: string | null; provider_ref?: string | null; cancel_at_period_end?: boolean; ended_reason?: string | null
   billing_anchor_day?: number | null
+  pending_plan_code?: string | null; pending_plan_at?: number | null
 }
 type SubInvoiceRow = { period_start: number; period_end: number; invoice_id: string; total_cents: number; currency: string; kind: string; number_text?: string | null; payment_status?: string; invoice_unavailable?: boolean }
 function subscriptionsCommand(http: ApiClient, cli: string): Command {
@@ -256,17 +257,19 @@ function subscriptionsCommand(http: ApiClient, cli: string): Command {
       kv([['id', res.subscription.short_id], ['plan', res.subscription.plan_code], ['status', res.subscription.status], ['period ends', fmtDate(res.subscription.current_period_end)]])
       if (res.subscription.status === 'incomplete') console.log(`\n  Next: ${cli} stripe checkout --subscription ${res.subscription.short_id} --success <url> --cancel <url>`)
     }))
-  cmd.addCommand(new Command('plan').argument('<ref>').argument('<plan>', 'Plan id / short_id / code').description('Move an invoice-collected subscription to another plan')
-    .action(async (ref: string, plan: string) => {
-      const res = await http.post<{ subscription: SubRow }>(`/subscriptions/${ref}/plan`, { plan_id: plan }).catch(die)
-      success(`Subscription ${res.subscription.short_id} is now on ${res.subscription.plan_code}`)
+  cmd.addCommand(new Command('plan').argument('<ref>').argument('<plan>', 'Plan id / short_id / code').description('Move an invoice-collected subscription to another plan; a downgrade waits for the period to end')
+    .option('--now', 'Apply a downgrade at once (administrators)')
+    .action(async (ref: string, plan: string, o: { now?: boolean }) => {
+      const res = await http.post<{ subscription: SubRow }>(`/subscriptions/${ref}/plan`, { plan_id: plan, ...(o.now ? { effective: 'now' } : {}) }).catch(die)
+      const s = res.subscription
+      success(s.pending_plan_code ? `Subscription ${s.short_id} stays on ${s.plan_code} and moves to ${s.pending_plan_code} on ${fmtDate(s.pending_plan_at!)}` : `Subscription ${s.short_id} is now on ${s.plan_code}`)
     }))
   cmd.addCommand(new Command('get').argument('<ref>').description('Show a subscription').option(...outputOption())
     .action(async (ref: string, o: { output: string }) => {
       const res = await http.get<{ subscription: SubRow }>(`/subscriptions/${ref}`).catch(die)
       const s = res.subscription
       printOutput(s as unknown as Record<string, unknown>, o.output, () => kv([
-        ['id', s.short_id], ['customer', s.customer_name ?? s.customer_id], ['plan', s.plan_code],
+        ['id', s.short_id], ['customer', s.customer_name ?? s.customer_id], ['plan', s.pending_plan_code ? `${s.plan_code} (${s.pending_plan_code} from ${fmtDate(s.pending_plan_at!)})` : s.plan_code],
         ['status', s.cancel_at_period_end ? `${s.status} — ends at period end` : s.ended_reason ? `${s.status} (${s.ended_reason})` : s.status],
         ['collected by', s.provider ? `${s.provider} ${s.provider_ref ?? ''}`.trim() : s.collection ?? 'invoice'],
         ['period', `${fmtDate(s.current_period_start)} → ${fmtDate(s.current_period_end)}`],

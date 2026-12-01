@@ -89,6 +89,10 @@ default, once per customer per year), where no fee is charged and an advance fee
 An immediate `cancelSubscription` invoices the current period up to today (`invoice_failed`: nothing was canceled). New plan
 codes match `^[a-z0-9][a-z0-9_-]{1,39}$` and are not shaped like a short id (`bad_code`).
 
+A downgrade (`changeSubscriptionPlan` to a lower base price or another currency) waits for the period to end: the answer has
+`pending_plan_code` and `pending_plan_at`. `{ effective: 'now' }` (`billing subscriptions plan <ref> <plan> --now`) applies it
+at once and needs `billing.subscription.manage`.
+
 CLI also: `billing subscriptions resume <ref>`, `billing refunds ls [--status due]`, `billing refunds settle <id> --note <n>`.
 
 CLI: `billing plans create … --included 5.00 --bill-base advance --product <id> --flat-charge ipv4:3.00 --charge-product

@@ -63,7 +63,7 @@ under `/api`.
 | `GET` | `/subscriptions` | `billing.read` — list (`?status`, `?customer=<id / short id / external id>`) |
 | `GET` | `/subscriptions/:ref` | `billing.read` |
 | `POST` | `/subscriptions` | `billing.subscribe` — subscribe a customer to a plan (`collection: invoice \| provider`); one live subscription per customer |
-| `POST` | `/subscriptions/:ref/plan` | `billing.subscribe` — move an invoice-collected subscription to another plan |
+| `POST` | `/subscriptions/:ref/plan` | `billing.subscribe` — move an invoice-collected subscription to another plan; a downgrade waits for the period to end (`effective: "now"`: `billing.subscription.manage`) |
 | `PATCH` | `/subscriptions/:ref` | `billing.configure` — set `limits_override`, a deal with one customer |
 | `POST` | `/subscriptions/:ref/cancel` | `billing.subscribe` — cancel now (invoicing the current period up to today) or `at_period_end` (a provider-linked one ends at the provider) |
 | `PUT` | `/subscriptions/:ref/provider` | a payment provider's **service token only**, no permission names it; idempotent |
@@ -136,6 +136,14 @@ cancel included, plus usage) and ended; `502 invoice_failed` leaves it as it was
 - Once used (a refund, or a member's own cancel, of a plan with a fee), a customer's subscriptions started within
   `BILLING_WITHDRAWAL_COOLDOWN_DAYS` (365) have no window: admin-only, nothing waived or refundable.
 - A provider-collected subscription nobody charges yet (an abandoned checkout) is held to none of this.
+
+**Plan changes.** A plan with an equal or higher base price applies at once (no proration: the next close rates the whole
+period at it). A **downgrade** (a lower base price, or another currency) waits: the subscription shows `pending_plan_code`
+and `pending_plan_at` (the period's end), the current period is rated, limited and invoiced on the old plan, and the roll
+applies it. On a plan billed in advance the close invoices the new plan's fee for the new period (in another currency, on an
+invoice of its own). Another change replaces the waiting one, the current plan clears it, cancel at period end wins over
+it. `effective: "now"` applies a downgrade at once (`billing.subscription.manage`). Provider-collected subscriptions change
+at the provider, as before.
 
 **Plan codes** (new ones): `^[a-z0-9][a-z0-9_-]{1,39}$`, and not shaped like a short id.
 

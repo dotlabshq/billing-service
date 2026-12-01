@@ -154,6 +154,13 @@ export const SubscriptionEvents = defineAggregate('subscription', {
     currency: z.string().length(3),
     at: z.number().int(),
   }),
+  // A downgrade waiting for the period to end (1.4.0). '' and 0: nothing is waiting any more.
+  SubscriptionPendingPlanSet: z.object({
+    pending_plan_id: z.string(),
+    pending_plan_code: z.string(),
+    pending_plan_at: z.number().int(),
+    at: z.number().int(),
+  }),
   // A deal with one customer (1.1.0): limits that win over the plan's, per key. Same shape as a plan's
   // `limits` ('{}' clears it). Absent on every earlier event: no override.
   SubscriptionLimitsSet: z.object({ limits_override: z.string(), at: z.number().int() }),
@@ -212,7 +219,8 @@ export const CloseEvents = defineAggregate('close', {
 })
 
 // ── fee (the first advance fee, 1.4.0) ───────────────────────────────────────
-// A subscription on a `bill_base: 'advance'` plan is invoiced for its first period when it starts. The marker's stream is
+// A subscription on a `bill_base: 'advance'` plan is invoiced for its first period when it starts (and for the first period
+// on a plan in another currency). The marker's stream is
 // sha256('fee:' + subscription_id + ':' + period). Later periods' fees travel on the previous period's close.
 export const FeeEvents = defineAggregate('fee', {
   FeeInvoiced: z.object({

@@ -33,7 +33,7 @@ const CreateSub = z.object({
   billing_anchor_day: z.number().int().min(1).max(31).optional(), start_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
 }).refine((d) => d.billing_anchor_day === undefined || d.start_date === undefined, { message: 'Give billing_anchor_day or start_date, not both' })
 const CancelSub = z.object({ reason: z.string().optional(), at_period_end: z.boolean().optional() })
-const ChangePlan = z.object({ plan_id: z.string().min(1) })
+const ChangePlan = z.object({ plan_id: z.string().min(1), effective: z.literal('now').optional() })
 const SettleRefund = z.object({ note: z.string().trim().min(1).max(1000) })
 const AttachInvoice = z.object({ invoice_id: z.string().min(1), period_start: z.union([z.number().int(), z.string().regex(/^\d{4}-\d{2}-\d{2}$/)]) })
 const ProviderState = z.object({
@@ -289,7 +289,11 @@ export function billingRouter(store: Store, orgBaseUrl: string, customersBaseUrl
   })
 
   app.post('/subscriptions/:ref/plan', subscribe, body(ChangePlan), async (c) => {
-    const subscription = await store.changePlan(orgOf(c), c.req.param('ref'), c.req.valid('json').plan_id, auditOf(c, { org_id: orgOf(c) })).catch(fail)
+    const org_id = orgOf(c)
+    const { plan_id, effective } = c.req.valid('json')
+    const caller = effective ? await callerOf(c) : { admin: false }
+    // The close's lock: a change must not land between a period's invoice and its roll.
+    const subscription = await locked(org_id, () => store.changePlan(org_id, c.req.param('ref'), plan_id, { effective, caller }, auditOf(c, { org_id })).catch(fail))
     return c.json({ subscription })
   })
   app.put('/subscriptions/:ref/provider', providerOnly, body(ProviderState), async (c) => {
