@@ -139,6 +139,46 @@ describe('through a real MCP client', () => {
     expect(calls).toEqual([])
   })
 
+  describe.each([
+    ['billing_list_metrics', 'listMetricsPage', 'metrics', {}],
+    ['billing_list_plans', 'listPlansPage', 'plans', {}],
+    ['billing_list_subscriptions', 'listSubscriptionsPage', 'subscriptions', { status: 'active' }],
+    ['billing_list_usage', 'listUsagePage', 'usage', { subscription_id: 's1' }],
+  ] as const)('%s pages', (name, method, key, filter) => {
+    const rows = Array.from({ length: 250 }, (_, i) => ({ id: `r${i}` }))
+    const asked: Array<Record<string, unknown>> = []
+    const source = async (o: { limit: number; offset?: number }) => {
+      asked.push(o)
+      const end = (o.offset ?? 0) + o.limit
+      return { [key]: rows.slice(o.offset ?? 0, end), next_offset: end < rows.length ? end : null }
+    }
+    const open = () => { asked.length = 0; return session({ clients: () => ({ billing: { ...fake, [method]: source } }) } as never) }
+    const call = async (c: Client, args: Record<string, unknown>) => out(await c.callTool({ name, arguments: { ...filter, ...args } }))
+
+    it('the first page is 100; `next` reads to the end, with the same filters', async () => {
+      const c = await open()
+      const seen: unknown[] = []
+      let cursor: string | undefined
+      const sizes: number[] = []
+      do {
+        const page = await call(c, cursor ? { cursor } : {})
+        sizes.push(page[key].length); seen.push(...page[key]); cursor = page.next ?? undefined
+      } while (cursor)
+      expect(sizes).toEqual([100, 100, 50])
+      expect(seen).toEqual(rows)
+      expect(asked).toEqual([{ ...filter, limit: 100 }, { ...filter, limit: 100, offset: 100 }, { ...filter, limit: 100, offset: 200 }])
+    })
+
+    it('takes at most 500, and a cursor it did not give is refused before the API', async () => {
+      const c = await open()
+      expect((await call(c, { limit: 500 })).next).toBeNull()
+      expect(await refused(c, name, { ...filter, limit: 501 })).toBeTruthy()
+      expect(await refused(c, name, { ...filter, limit: 0 })).toBeTruthy()
+      expect((await call(c, { cursor: 'nonsense' })).error).toBe('invalid_cursor')
+      expect(asked).toHaveLength(1)
+    })
+  })
+
   it('attach loops over the pairs; one refusal does not stop the rest', async () => {
     const c = await session()
     const r = out(await c.callTool({ name: 'billing_attach_subscription_invoices', arguments: { ref: 's1', invoices: [{ invoice_id: 'draft', period_start: 5 }, { invoice_id: 'i2', period_start: '2026-11-01' }] } }))

@@ -462,15 +462,16 @@ export function createStore(fb: FoldBase) {
     }
     return (await getUsageById(org_id, id))!
   }
-  async function listUsage(org_id: string, opts: { subscription_id: string; period?: number; all?: boolean }): Promise<Usage[]> {
+  /** Newest first. With `page`, the database cuts it: usage is the list that grows without bound. */
+  async function listUsage(org_id: string, opts: { subscription_id: string; period?: number; page?: { limit: number; offset: number } }): Promise<Usage[]> {
     const sub = await subRowByRef(org_id, opts.subscription_id)
     if (!sub) throw new StoreError(404, 'subscription_not_found', `Subscription not found: ${opts.subscription_id}`)
     const { q } = scoped(org_id)
-    const limit = opts.all ? ALL : 1000
-    const res = opts.period !== undefined
-      ? await q.query<UsageRow>('usage', { where: { subscription_id: { eq: sub.id }, period: { eq: opts.period } }, sort: ['-created_at'], limit })
-      : await q.query<UsageRow>('usage', { where: { subscription_id: { eq: sub.id } }, sort: ['-created_at'], limit })
-    return newestFirst(res.rows).map(toUsage)
+    const res = await q.query<UsageRow>('usage', {
+      where: { subscription_id: { eq: sub.id }, ...(opts.period !== undefined ? { period: { eq: opts.period } } : {}) },
+      sort: ['-created_at', '-id'], ...(opts.page ?? { limit: 1000 }),
+    })
+    return res.rows.map(toUsage)
   }
   /** Aggregate usage readings exactly (decimals, not doubles): count the readings, add them, or take the peak. */
   function aggregate(rows: UsageRow[], agg: Aggregation): dec.Dec {

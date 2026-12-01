@@ -16,7 +16,8 @@ A subscription's invoices (tallyroll B1), the month-end clamp, and paged lists. 
 - Invoices billing creates carry `metadata: { billing_subscription_id, billing_period_start }`.
 - `PeriodClosed` records `period_end`.
 - Paging: `limit` (1-500) and `offset` on `/metrics`, `/plans`, `/subscriptions`, `/usage` and a subscription's invoices, answering `next_offset`. Without them the
-  lists answer as before. Client: `limit`/`offset` options and `list…Page` methods.
+  lists answer as before. Client: `limit`/`offset` options and `list…Page` methods. Usage is paged by the database; the other
+  lists are cut by the service (of at most 10 000 rows).
 - MCP: `billing_list_subscription_invoices`, `billing_attach_subscription_invoices`; every `billing_list_*` tool takes `limit` and `cursor` and returns `next`.
 - CLI: `billing subscriptions invoices <ref> [--expand]`, `billing subscriptions attach <ref> <period_start=invoice...>`.
 

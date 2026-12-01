@@ -282,8 +282,12 @@ export function billingRouter(store: Store, orgBaseUrl: string, customersBaseUrl
     if (!subscription_id) return c.json({ error: 'subscription_required', message: 'Missing ?subscription=<ref>' }, 400)
     const period = c.req.query('period')
     const page = pageQuery(c)
-    const usage = await store.listUsage(orgOf(c), { subscription_id, ...(period ? { period: Number(period) } : {}), all: isPaged(page) }).catch(fail)
-    return c.json(paged('usage', usage, page))
+    const of = { subscription_id, ...(period ? { period: Number(period) } : {}) }
+    if (!isPaged(page)) return c.json({ usage: await store.listUsage(orgOf(c), of).catch(fail) })
+    // One row more than asked only says there is another page.
+    const limit = page.limit ?? 500, offset = page.offset ?? 0
+    const rows = await store.listUsage(orgOf(c), { ...of, page: { limit: limit + 1, offset } }).catch(fail)
+    return c.json({ usage: rows.slice(0, limit), next_offset: rows.length > limit ? offset + limit : null })
   })
   app.post('/usage', meter, body(RecordUsage), async (c) => {
     const usage = await store.recordUsage(orgOf(c), c.req.valid('json'), auditOf(c, { org_id: orgOf(c) })).catch(fail)
