@@ -146,6 +146,11 @@ dtab billing subs cancel <sub-ref> --reason "downgraded"
 
 ---
 
+**Anchors, included usage, advance fees (1.4.0).** `create … --anchor-day 1` or `--start-date 2026-10-15` sets the day
+periods start on. A plan may include usage (`--included 5.00`), bill its fee when a period opens (`--bill-base advance`) and
+name catalog products (`--product`, `--charge-product`). `subs cancel <ref> --at-period-end` ends it with the period; a plain
+cancel invoices the days used. See the [README](../README.md).
+
 ## 4. Usage — record what they consumed
 
 Every usage event carries a `--txn` (transaction id): **your** idempotency key.

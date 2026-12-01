@@ -48,6 +48,18 @@ export const MetricEvents = defineAggregate('metric', {
 export const Interval = z.enum(['monthly'])
 export type Interval = z.infer<typeof Interval>
 
+/** When a plan's base fee is invoiced: `arrears` (at the close of the period, the default) or `advance` (when it opens). */
+export const BillBase = z.enum(['arrears', 'advance'])
+export type BillBase = z.infer<typeof BillBase>
+
+// The 1.4.0 plan fields. Written only when they are not the default, so a plain plan's events look as before; an event
+// without them folds to NULL, which reads as the default (included 0, arrears, no product).
+const PlanExtras = {
+  included_usage_cents: z.number().int().optional(),
+  bill_base: BillBase.optional(),
+  product_id: z.string().optional(),
+}
+
 export const PlanEvents = defineAggregate('plan', {
   PlanCreated: z.object({
     code: z.string().min(1),        // unique per org
@@ -57,12 +69,14 @@ export const PlanEvents = defineAggregate('plan', {
     base_amount_cents: z.number().int(),  // recurring base fee (0 = usage-only)
     charges: z.string(),                // JSON: [{ metric_code, unit_amount_cents }]
     short_id: z.string().min(1),
+    ...PlanExtras,
     at: z.number().int(),
   }),
   PlanUpdated: z.object({
     name: z.string().min(1),
     base_amount_cents: z.number().int(),
     charges: z.string(),
+    ...PlanExtras,
     at: z.number().int(),
   }),
   // The plan's limits (1.1.0): a JSON object { key: integer | null } as a string, '{}' for none. A plan's own
@@ -106,6 +120,9 @@ export const SubscriptionEvents = defineAggregate('subscription', {
     // `invoice`, which is what those subscriptions were.
     status: z.enum(['incomplete', 'active']),
     collection: Collection,
+    // An anchored subscription (1.4.0): its periods run from anchor day to anchor day in this time zone. Absent otherwise.
+    billing_anchor_day: z.number().int().optional(),
+    time_zone: z.string().optional(),
     at: z.number().int(),
   }),
   // Advance to the next period (period-close, F4d).
@@ -142,6 +159,8 @@ export const SubscriptionEvents = defineAggregate('subscription', {
   // The customer asked to stop at the end of the period; still active until then.
   SubscriptionCancelAtPeriodEndSet: z.object({
     cancel_at_period_end: z.boolean(),
+    // Why (1.4.0, invoice-collected): becomes `ended_reason` when the last period is closed.
+    reason: z.string().optional(),
     at: z.number().int(),
   }),
 })
@@ -179,6 +198,26 @@ export const CloseEvents = defineAggregate('close', {
     currency: z.string(),
     // Where the billed period ends (1.3.0); absent on earlier events.
     period_end: z.number().int().optional(),
+    // 1.4.0, absent on earlier events. `usage` is JSON [{ metric_code, total_cents, covered_cents, overage_cents }];
+    // `advance_period` is the start of the next period when this close's invoice carries that period's fee in advance.
+    usage: z.string().optional(),
+    advance_period: z.number().int().optional(),
+    advance_fee_cents: z.number().int().optional(),
+    at: z.number().int(),
+  }),
+})
+
+// ── fee (the first advance fee, 1.4.0) ───────────────────────────────────────
+// A subscription on a `bill_base: 'advance'` plan is invoiced for its first period when it starts. The marker's stream is
+// sha256('fee:' + subscription_id + ':' + period). Later periods' fees travel on the previous period's close.
+export const FeeEvents = defineAggregate('fee', {
+  FeeInvoiced: z.object({
+    subscription_id: z.string().min(1),
+    period: z.number().int(),
+    period_end: z.number().int(),
+    invoice_id: z.string().min(1),
+    total_cents: z.number().int(),
+    currency: z.string(),
     at: z.number().int(),
   }),
 })

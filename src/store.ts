@@ -1,23 +1,32 @@
 import { createHash } from 'node:crypto'
 import { type FoldBase, FoldBaseError } from '@baseworks/foldbase'
-import { MetricEvents, PlanEvents, SubscriptionEvents, UsageEvents, CloseEvents, AttachmentEvents } from '@baseworks/billing/events'
+import { MetricEvents, PlanEvents, SubscriptionEvents, UsageEvents, CloseEvents, FeeEvents, AttachmentEvents } from '@baseworks/billing/events'
 import type { EmitAudit } from '@baseworks/auth/principal'
 import type {
   MetricDto, MetricRow, PlanDto, PlanRow, ChargeDto,
   SubscriptionDto, SubscriptionRow, SubscriptionStatus, Collection,
   UsageDto, UsageRow, PeriodRatingDto, RatedLineDto, Aggregation, Limits,
-  CloseRow, CloseResultDto, UnitPrice, AttachmentRow, SubscriptionInvoice,
+  CloseRow, CloseResultDto, UnitPrice, AttachmentRow, FeeRow, SubscriptionInvoice, BillBase, CoveredUsage,
 } from '@baseworks/billing'
 import * as dec from './lib/decimal.js'
+import * as per from './lib/period.js'
 import { generateShortId } from '@baseworks/core'
+
+export { addMonth } from './lib/period.js'
 
 /** What a caller sends, as the routes hand it over: snake_case, the old names already renamed. */
 export interface CreateMetricInput { code: string; name: string; aggregation: Aggregation; unit?: string | undefined }
 export interface UpdateMetricInput { name?: string | undefined; aggregation?: Aggregation | undefined; unit?: string | undefined }
 /** A charge as the routes hand it over: a price in whole cents per unit, OR an exact price per N units. */
-export interface ChargeIn { metric_code: string; unit_amount_cents?: number | undefined; unit_price?: UnitPrice | undefined }
-export interface CreatePlanInput { code: string; name: string; currency: string; interval?: 'monthly' | undefined; base_amount_cents?: number | undefined; charges?: ChargeIn[] | undefined; limits?: Limits | undefined }
-export interface UpdatePlanInput { name?: string | undefined; base_amount_cents?: number | undefined; charges?: ChargeIn[] | undefined; limits?: Limits | undefined }
+export interface ChargeIn { metric_code: string; unit_amount_cents?: number | undefined; unit_price?: UnitPrice | undefined; draws_on_included?: boolean | undefined; product_id?: string | undefined }
+export interface CreatePlanInput { code: string; name: string; currency: string; interval?: 'monthly' | undefined; base_amount_cents?: number | undefined; charges?: ChargeIn[] | undefined; limits?: Limits | undefined; included_usage_cents?: number | undefined; bill_base?: BillBase | undefined; product_id?: string | undefined }
+export interface UpdatePlanInput { name?: string | undefined; base_amount_cents?: number | undefined; charges?: ChargeIn[] | undefined; limits?: Limits | undefined; included_usage_cents?: number | undefined; bill_base?: BillBase | undefined; product_id?: string | null | undefined }
+export interface CreateSubscriptionData {
+  customer_id: string; customer_name: string; plan_ref: string; collection?: Collection | undefined
+  /** An anchor day, or a start date (`YYYY-MM-DD`); with either, `time_zone` is the organization's. */
+  billing_anchor_day?: number | undefined; start_date?: string | undefined; time_zone?: string | undefined
+}
+export interface CancelInput { reason: string; at_period_end?: boolean | undefined }
 export interface RecordUsageInput { subscription_id: string; metric_code: string; quantity: number; transaction_id: string }
 export interface ProviderSubscriptionState {
   provider: string; provider_ref: string; status: 'active' | 'past_due' | 'canceled'; plan_code: string
@@ -42,12 +51,15 @@ type PeriodRating = Omit<PeriodRatingDto, 'lines'> & { lines: RatedLineDto[] }
 type RatedLine = RatedLineDto
 type CloseResult = CloseResultDto
 
-/** Create + finalize an invoice for a closed period (injected — the HTTP call to
+/** One line as invoice-service takes it. */
+export interface InvoiceLine { description: string; quantity: number; unit_price_cents: number; product_id?: string }
+
+/** Create + finalize an invoice for a subscription-period (injected — the HTTP call to
  *  invoice-service lives in the route, the store stays foldbase-only). */
 export type Invoicer = (o: {
   customer_id: string
   currency: string
-  lines: Array<{ description: string; quantity: number; unit_price_cents: number }>
+  lines: InvoiceLine[]
   /** Which subscription and period it is for: generic metadata, so the invoice can be traced from its own side. */
   metadata: { billing_subscription_id: string; billing_period_start: number }
   due_at?: number
@@ -58,38 +70,8 @@ export interface PageInput { limit?: number | undefined; offset?: number | undef
 /** What invoice-service says about an invoice somebody wants to attach. */
 export interface FoundInvoice { id: string; status: string; customer_id: string; total_cents: number; currency: string }
 
-const daysInMonth = (year: number, month: number): number => new Date(Date.UTC(year, month + 1, 0)).getUTCDate()
-/**
- * A calendar month after `ms`, in UTC, at the same time of day. A day the month lacks clamps to its last day, and the
- * cycle's own day (`anchorDay`, the day the subscription started) comes back after it: Jan 31 → Feb 28 → Mar 31. A cycle
- * that had already drifted before the clamp (Jan 31 → Mar 3) stays on the day it is on: moving it would make one period
- * much longer or shorter than a month.
- */
-export function addMonth(ms: number, anchorDay: number = new Date(ms).getUTCDate()): number {
-  const d = new Date(ms)
-  const [year, month, day] = [d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()]
-  const onCycle = day === Math.min(anchorDay, daysInMonth(year, month))
-  const [toYear, toMonth] = month === 11 ? [year + 1, 0] : [year, month + 1]
-  return Date.UTC(toYear, toMonth, Math.min(onCycle ? anchorDay : day, daysInMonth(toYear, toMonth)),
-    d.getUTCHours(), d.getUTCMinutes(), d.getUTCSeconds(), d.getUTCMilliseconds())
-}
 /** How many months before a subscription's first period an invoice can still be attached to. */
 const HISTORY_MONTHS = 60
-/** `months` calendar months before `ms`, in UTC, on the day `ms` is on (clamped to a shorter month's end), same time of day. */
-function monthsBefore(ms: number, months: number): number {
-  const d = new Date(ms)
-  const to = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() - months, 1))
-  const [year, month] = [to.getUTCFullYear(), to.getUTCMonth()]
-  return Date.UTC(year, month, Math.min(d.getUTCDate(), daysInMonth(year, month)),
-    d.getUTCHours(), d.getUTCMinutes(), d.getUTCSeconds(), d.getUTCMilliseconds())
-}
-/** The end a close before 1.3.0 gave a period (`setMonth`, which overflows): only to show what such a close did not record. */
-function overflowingMonth(ms: number): number {
-  const d = new Date(ms)
-  d.setUTCMonth(d.getUTCMonth() + 1)
-  return d.getTime()
-}
-const dateOf = (ms: number): string => new Date(ms).toISOString().slice(0, 10)
 /** The page asked for; everything when nothing was. */
 export const pageOfList = <T>(all: T[], p: PageInput): T[] =>
   all.slice(p.offset ?? 0, p.limit === undefined ? undefined : (p.offset ?? 0) + p.limit)
@@ -133,15 +115,20 @@ export function snake(payload: Record<string, unknown>): Record<string, unknown>
  * display figure). Old charges stay as they are in the log.
  */
 function storeCharge(c: ChargeDto): Record<string, unknown> {
+  // `draws_on_included` and `product_id` (1.4.0) are written only when they say something other than the default.
+  const extra = { ...(c.draws_on_included ? {} : { draws_on_included: false }), ...(c.product_id ? { product_id: c.product_id } : {}) }
   return c.unit_price.per_units === 1
-    ? { metric_code: c.metric_code, unit_amount_cents: c.unit_price.amount_cents }
-    : { metric_code: c.metric_code, unit_price: c.unit_price, unit_amount_cents: c.unit_amount_cents }
+    ? { metric_code: c.metric_code, unit_amount_cents: c.unit_price.amount_cents, ...extra }
+    : { metric_code: c.metric_code, unit_price: c.unit_price, unit_amount_cents: c.unit_amount_cents, ...extra }
 }
 function normalizeCharge(raw: Record<string, unknown>): Charge {
   const up = raw['unit_price'] as UnitPrice | undefined
   const whole = raw['unit_amount_cents'] as number | undefined
   const unit_price: UnitPrice = up ? { amount_cents: up.amount_cents, per_units: up.per_units } : { amount_cents: whole ?? 0, per_units: 1 }
-  return { metric_code: raw['metric_code'] as string, unit_amount_cents: whole ?? dec.perUnitCents(unit_price.amount_cents, unit_price.per_units), unit_price } as Charge
+  return {
+    metric_code: raw['metric_code'] as string, unit_amount_cents: whole ?? dec.perUnitCents(unit_price.amount_cents, unit_price.per_units), unit_price,
+    draws_on_included: raw['draws_on_included'] !== false, product_id: (raw['product_id'] as string | undefined) || null,
+  }
 }
 
 /** The charges of a plan as stored (a JSON string), in snake_case whichever release wrote them, each with its exact price. */
@@ -179,8 +166,53 @@ const toMetric = (r: MetricRow): Metric => ({
 const toPlan = (r: PlanRow): Plan => ({
   id: r.id, short_id: r.short_id, code: r.code, name: r.name, currency: r.currency,
   interval: r.interval, base_amount_cents: r.base_amount_cents, charges: parseCharges(r.charges), limits: parseLimits(r.limits), archived: !!r.archived,
+  included_usage_cents: r.included_usage_cents ?? 0, bill_base: r.bill_base ?? 'arrears', product_id: r.product_id || null,
   created_at: r.created_at, updated_at: r.updated_at,
 })
+
+/**
+ * A new plan code (1.4.0). Existing codes keep working: lookups are unchanged, only new ones are checked. A code that could
+ * be a short id would be shadowed by one in a lookup by reference.
+ */
+export const PLAN_CODE = /^[a-z0-9][a-z0-9_-]{1,39}$/
+/** The shape `generateShortId` makes. */
+const SHORT_ID = /^[bcdfghjkmnpqrstvwxyz2-8]{6}$/
+function checkPlanCode(code: string): void {
+  if (!PLAN_CODE.test(code)) throw new StoreError(400, 'bad_code', `Plan code '${code}' must match ${PLAN_CODE.source}`)
+  if (SHORT_ID.test(code)) throw new StoreError(400, 'bad_code', `Plan code '${code}' looks like a short id: use a code with a vowel, another length or a separator`)
+}
+function checkProductId(v: string): string {
+  if (!v.trim() || v.length > 200) throw new StoreError(400, 'bad_product_id', 'product_id is a non-empty string of at most 200 characters')
+  return v
+}
+/** The 1.4.0 plan fields as an event carries them: only what is not the default. */
+function planExtras(p: { included_usage_cents: number; bill_base: BillBase; product_id: string | null }) {
+  if (!Number.isSafeInteger(p.included_usage_cents) || p.included_usage_cents < 0) throw new StoreError(400, 'bad_included_usage', 'included_usage_cents must be a non-negative integer')
+  return {
+    ...(p.included_usage_cents ? { included_usage_cents: p.included_usage_cents } : {}),
+    ...(p.bill_base === 'advance' ? { bill_base: p.bill_base } : {}),
+    ...(p.product_id !== null ? { product_id: checkProductId(p.product_id) } : {}),
+  }
+}
+
+/**
+ * What the included amount pays of each drawing amount (cents): min(included, their sum), split pro rata. Each share is
+ * rounded down and the cents left over go to the largest amount (ties: charge order), spilling to the next largest only
+ * where the largest has no room, so the shares sum exactly to the covered total and none exceeds its amount.
+ */
+export function splitIncluded(included: number, amounts: number[]): number[] {
+  const sum = amounts.reduce((a, b) => a + BigInt(b), 0n)
+  const covered = BigInt(included) < sum ? BigInt(included) : sum
+  if (covered <= 0n) return amounts.map(() => 0)
+  const shares = amounts.map((a) => Number(covered * BigInt(a) / sum))
+  let rest = Number(covered) - shares.reduce((a, b) => a + b, 0)
+  for (const i of amounts.map((_, i) => i).sort((a, b) => amounts[b]! - amounts[a]! || a - b)) {
+    const take = Math.min(rest, amounts[i]! - shares[i]!)
+    shares[i]! += take
+    rest -= take
+  }
+  return shares
+}
 
 export type Store = ReturnType<typeof createStore>
 
@@ -194,6 +226,7 @@ export function createStore(fb: FoldBase) {
       subscriptions: t.catalog(SubscriptionEvents),
       usage: t.catalog(UsageEvents),
       closes: t.catalog(CloseEvents),
+      fees: t.catalog(FeeEvents),
       attachments: t.catalog(AttachmentEvents),
       version: (streamId: string) => t.streamVersion(streamId).then((v) => v.version),
     }
@@ -273,7 +306,11 @@ export function createStore(fb: FoldBase) {
       const metric = await getMetric(org_id, c.metric_code)
       if (!metric) throw new StoreError(400, 'unknown_metric', `Charge references unknown metric '${c.metric_code}'`)
       if (metric.archived) throw new StoreError(409, 'metric_archived', `Metric '${c.metric_code}' is archived and cannot be charged on a plan`)
-      out.push(normalizeCharge({ metric_code: c.metric_code, ...(whole ? { unit_amount_cents: c.unit_amount_cents } : { unit_price: c.unit_price }) }))
+      out.push(normalizeCharge({
+        metric_code: c.metric_code, ...(whole ? { unit_amount_cents: c.unit_amount_cents } : { unit_price: c.unit_price }),
+        ...(c.draws_on_included === undefined ? {} : { draws_on_included: c.draws_on_included }),
+        ...(c.product_id === undefined ? {} : { product_id: checkProductId(c.product_id) }),
+      }))
     }
     return out
   }
@@ -287,13 +324,15 @@ export function createStore(fb: FoldBase) {
     const r = await planRowByRef(org_id, ref); return r ? toPlan(r) : null
   }
   async function createPlan(org_id: string, input: CreatePlanInput, audit: Audit): Promise<Plan> {
+    checkPlanCode(input.code)
+    const extras = planExtras({ included_usage_cents: input.included_usage_cents ?? 0, bill_base: input.bill_base ?? 'arrears', product_id: input.product_id ?? null })
     const taken = await getPlan(org_id, input.code)
     if (taken) throw new StoreError(409, 'code_taken', `Plan code '${input.code}' is taken${taken.archived ? ' (by an archived plan: its subscriptions keep the code)' : ''}`)
     const limits = input.limits === undefined ? undefined : checkLimits(input.limits)
     const charges = await validateCharges(org_id, input.charges ?? [])
     const { plans, version } = scoped(org_id)
     const id = PlanEvents.newId(); const now = Date.now()
-    await plans.emit(id, 0, 'PlanCreated', { code: input.code, name: input.name, currency: input.currency, interval: input.interval ?? 'monthly', base_amount_cents: input.base_amount_cents ?? 0, charges: JSON.stringify(charges.map(storeCharge)), short_id: generateShortId(), at: now }, audit)
+    await plans.emit(id, 0, 'PlanCreated', { code: input.code, name: input.name, currency: input.currency, interval: input.interval ?? 'monthly', base_amount_cents: input.base_amount_cents ?? 0, charges: JSON.stringify(charges.map(storeCharge)), short_id: generateShortId(), ...extras, at: now }, audit)
     if (limits && Object.keys(limits).length > 0) await plans.emit(id, await version(id), 'PlanLimitsSet', { limits: JSON.stringify(limits), at: now }, audit)
     return (await getPlan(org_id, id))!
   }
@@ -303,8 +342,15 @@ export function createStore(fb: FoldBase) {
     const limits = patch.limits === undefined ? undefined : checkLimits(patch.limits)
     const charges = patch.charges ? await validateCharges(org_id, patch.charges) : parseCharges(row.charges)
     const { plans, version } = scoped(org_id)
-    if (patch.name !== undefined || patch.base_amount_cents !== undefined || patch.charges !== undefined) {
-      await plans.emit(row.id, await version(row.id), 'PlanUpdated', { name: patch.name ?? row.name, base_amount_cents: patch.base_amount_cents ?? row.base_amount_cents, charges: JSON.stringify(charges.map(storeCharge)), at: Date.now() }, audit)
+    // PlanUpdated carries the plan's whole state: what the patch does not name is written as it is.
+    const current = toPlan(row)
+    const extras = planExtras({
+      included_usage_cents: patch.included_usage_cents ?? current.included_usage_cents,
+      bill_base: patch.bill_base ?? current.bill_base,
+      product_id: patch.product_id === undefined ? current.product_id : patch.product_id,
+    })
+    if ([patch.name, patch.base_amount_cents, patch.charges, patch.included_usage_cents, patch.bill_base, patch.product_id].some((v) => v !== undefined)) {
+      await plans.emit(row.id, await version(row.id), 'PlanUpdated', { name: patch.name ?? row.name, base_amount_cents: patch.base_amount_cents ?? row.base_amount_cents, charges: JSON.stringify(charges.map(storeCharge)), ...extras, at: Date.now() }, audit)
     }
     // Its own event: the limits are replaced whole, and what a plan change did not name stays as it was.
     if (limits) await plans.emit(row.id, await version(row.id), 'PlanLimitsSet', { limits: JSON.stringify(limits), at: Date.now() }, audit)
@@ -332,6 +378,7 @@ export function createStore(fb: FoldBase) {
     provider: r.provider || null, provider_ref: r.provider_ref || null,
     cancel_at_period_end: !!r.cancel_at_period_end, ended_reason: r.ended_reason || null,
     limits: { ...plan_limits, ...parseLimits(r.limits_override) }, limits_override: parseLimits(r.limits_override),
+    billing_anchor_day: r.billing_anchor_day ?? null, time_zone: r.time_zone || null,
     current_period_start: r.current_period_start, current_period_end: r.current_period_end,
     started_at: r.started_at, created_at: r.created_at, updated_at: r.updated_at,
   })
@@ -385,7 +432,54 @@ export function createStore(fb: FoldBase) {
     return !!plan && isFree(plan)
   }
 
-  async function createSubscription(org_id: string, input: { customer_id: string; customer_name: string; plan_ref: string; collection?: Collection }, audit: Audit): Promise<Subscription> {
+  // ── periods ───────────────────────────────────────────────────────────────
+  const collectionOf = (r: SubscriptionRow): Collection => r.collection ?? 'invoice'
+  const anchorOf = (r: SubscriptionRow): per.Anchor | null =>
+    r.billing_anchor_day && r.time_zone ? { day: r.billing_anchor_day, time_zone: r.time_zone } : null
+  const zoneOf = (r: SubscriptionRow): string => anchorOf(r)?.time_zone ?? 'UTC'
+  /** The end of the period that starts at `start`, on this subscription's own cycle. */
+  const periodEndFrom = (r: SubscriptionRow, start: number): number => {
+    const a = anchorOf(r)
+    return a ? per.nextBoundary(a, start) : per.addMonth(start, new Date(r.started_at).getUTCDate())
+  }
+  /**
+   * How much of a full period a period `[start, end)` charges for, in calendar days, or null for all of it (D1). Short at
+   * the front: the first period of an anchored subscription that did not start on its anchor, counted against the full
+   * anchor period that contains it. Short at the back: canceled at `until`, which counts the day it happens on.
+   */
+  function shortPeriod(r: SubscriptionRow, start: number, end: number, until?: number): { days: number; of_days: number } | null {
+    const a = anchorOf(r)
+    const zone = zoneOf(r)
+    const of_days = a ? per.daysBetween(per.previousBoundary(a, start), per.nextBoundary(a, start), zone) : per.daysBetween(start, end, zone)
+    let days = a ? per.daysBetween(start, per.nextBoundary(a, start), zone) : of_days
+    if (until !== undefined && until < end) days = Math.min(days, per.daysBetween(start, until, zone) + 1)
+    days = Math.max(0, Math.min(days, of_days))
+    return days >= of_days ? null : { days, of_days }
+  }
+  /** Rounded once, half up to the cent. */
+  const prorate = (cents: number, part: { days: number; of_days: number } | null): number =>
+    part ? Number(dec.divRoundHalfUp(BigInt(cents) * BigInt(part.days), BigInt(part.of_days))) : cents
+
+  /** `product_id` goes on a line only when there is one. */
+  const product = (product_id: string | null): { product_id?: string } => (product_id ? { product_id } : {})
+  /** A base fee invoiced before its period: says which period it is for. */
+  const advanceLine = (plan: Plan, cents: number, start: number, end: number, zone: string, part: { days: number; of_days: number } | null): InvoiceLine => ({
+    description: `${plan.code} base fee in advance, ${per.dateOf(start, zone)} to ${per.dateOf(end, zone)}${part ? ` (${part.days}/${part.of_days} days)` : ''}`,
+    quantity: 1, unit_price_cents: cents, ...product(plan.product_id),
+  })
+
+  /** Whether a period's own fee was invoiced before its close: by its first-fee marker, or on the previous period's close. */
+  async function feeInvoiced(org_id: string, subscription_id: string, period: number): Promise<boolean> {
+    if (await rowById(org_id, 'fees', periodStreamId('fee', subscription_id, period))) return true
+    return (await rowsOf<CloseRow>(org_id, 'closes', subscription_id)).some((c) => c.advance_period === period)
+  }
+
+  /**
+   * Create with a pre-resolved customer (via customers-service) + a plan ref. On a `bill_base: 'advance'` plan collected by
+   * invoice the first fee is invoiced here; if that fails the subscription stands, `warning` says so, and the first close
+   * bills the fee.
+   */
+  async function createSubscription(org_id: string, input: CreateSubscriptionData, audit: Audit, invoicer: Invoicer): Promise<{ subscription: Subscription; warning?: string }> {
     const plan = await getPlan(org_id, input.plan_ref)
     if (!plan) throw new StoreError(404, 'plan_not_found', `Plan not found: ${input.plan_ref}`)
     if (plan.archived) throw new StoreError(409, 'plan_archived', `Plan '${plan.code}' is archived: new subscriptions cannot be put on it`)
@@ -394,6 +488,31 @@ export function createStore(fb: FoldBase) {
     // whoever would have collected. A paid plan a provider collects waits for
     // the provider to report the first payment.
     const status = collection === 'provider' && !isFree(plan) ? 'incomplete' : 'active'
+
+    const now = Date.now()
+    let period = { start: now, end: per.addMonth(now), started_at: now }
+    let anchor: per.Anchor | null = null
+    if (input.billing_anchor_day !== undefined || input.start_date !== undefined) {
+      if (input.billing_anchor_day !== undefined && input.start_date !== undefined) {
+        throw new StoreError(400, 'bad_anchor', 'Give billing_anchor_day or start_date, not both')
+      }
+      if (collection === 'provider') throw new StoreError(400, 'anchor_not_applicable', 'A payment provider sets the periods of what it collects: no anchor or start date')
+      const time_zone = input.time_zone && per.isTimeZone(input.time_zone) ? input.time_zone : 'UTC'
+      if (input.start_date !== undefined) {
+        const date = per.parseDate(input.start_date)
+        if (!date) throw new StoreError(400, 'bad_start_date', `start_date is a date, YYYY-MM-DD (got '${input.start_date}')`)
+        const started_at = per.startOfDate(date, time_zone)
+        if (started_at > now) throw new StoreError(400, 'start_date_in_future', `start_date ${input.start_date} is in the future`)
+        anchor = { day: date.day, time_zone }
+        // The anchor period that contains now: nothing before it is created or invoiced.
+        period = { start: per.previousBoundary(anchor, now), end: per.nextBoundary(anchor, now), started_at }
+      } else {
+        const day = input.billing_anchor_day!
+        if (!Number.isInteger(day) || day < 1 || day > 31) throw new StoreError(400, 'bad_anchor', 'billing_anchor_day is a day of the month, 1 to 31')
+        anchor = { day, time_zone }
+        period = { start: now, end: per.nextBoundary(anchor, now), started_at: now }
+      }
+    }
 
     // One live subscription per customer. The single exception is the way up
     // from a free plan to a paid one a provider collects: that opens
@@ -411,21 +530,47 @@ export function createStore(fb: FoldBase) {
     }
     const { subscriptions } = scoped(org_id)
     const id = SubscriptionEvents.newId()
-    const now = Date.now()
     await subscriptions.emit(id, 0, 'SubscriptionCreated', {
       customer_id: input.customer_id, customer_name: input.customer_name,
       plan_id: plan.id, plan_code: plan.code, currency: plan.currency,
-      current_period_start: now, current_period_end: addMonth(now), started_at: now,
-      short_id: generateShortId(), status, collection, at: now,
+      current_period_start: period.start, current_period_end: period.end, started_at: period.started_at,
+      short_id: generateShortId(), status, collection,
+      ...(anchor ? { billing_anchor_day: anchor.day, time_zone: anchor.time_zone } : {}), at: now,
     }, audit)
-    return (await getSubscription(org_id, id))!
+
+    let warning: string | undefined
+    if (collection === 'invoice' && plan.bill_base === 'advance') {
+      try {
+        await invoiceFirstFee(org_id, (await subRowByRef(org_id, id))!, plan, audit, invoicer)
+      } catch (e) {
+        warning = `The subscription was created, but its first fee was not invoiced (${(e as Error).message}). The first period close will invoice it.`
+      }
+    }
+    return { subscription: (await getSubscription(org_id, id))!, ...(warning ? { warning } : {}) }
+  }
+  async function invoiceFirstFee(org_id: string, sub: SubscriptionRow, plan: Plan, audit: Audit, invoicer: Invoicer): Promise<void> {
+    const start = sub.current_period_start, end = sub.current_period_end
+    const part = shortPeriod(sub, start, end)
+    const cents = prorate(plan.base_amount_cents, part)
+    if (cents <= 0) return
+    const inv = await invoicer({
+      customer_id: sub.customer_id, currency: plan.currency, lines: [advanceLine(plan, cents, start, end, zoneOf(sub), part)],
+      metadata: { billing_subscription_id: sub.id, billing_period_start: start },
+    })
+    const { fees } = scoped(org_id)
+    await fees.emit(periodStreamId('fee', sub.id, start), 0, 'FeeInvoiced', { subscription_id: sub.id, period: start, period_end: end, invoice_id: inv.id, total_cents: cents, currency: plan.currency, at: Date.now() }, audit)
   }
   /** A subscription whose plan and end belong to the payment provider that collects it. */
   const managedByProvider = (r: SubscriptionRow): boolean => !!r.provider_ref
   const providerManaged = (r: SubscriptionRow) => new StoreError(409, 'managed_by_provider',
     `Collected by ${r.provider}: change or end it through the provider, which reports back here`)
 
-  async function cancelSubscription(org_id: string, ref: string, reason: string, audit: Audit): Promise<Subscription> {
+  /**
+   * End a subscription. An invoice-collected one either stops at the end of its period (`at_period_end`: the close that
+   * ends the period invoices it and cancels) or now, in which case the current period is closed and invoiced up to now
+   * first. A fee already invoiced in advance is not credited back.
+   */
+  async function cancelSubscription(org_id: string, ref: string, input: CancelInput, audit: Audit, invoicer: Invoicer): Promise<Subscription> {
     const row = await subRowByRef(org_id, ref); if (!row) throw new StoreError(404, 'not_found')
     if (statusOf(row) === 'canceled') throw new StoreError(409, 'already_canceled', 'Subscription is already canceled')
     // Ending it here while the provider keeps charging would be a customer
@@ -433,7 +578,15 @@ export function createStore(fb: FoldBase) {
     // charging it and may be ended here (an abandoned or expired checkout).
     if (managedByProvider(row)) throw providerManaged(row)
     const { subscriptions, version } = scoped(org_id)
-    await subscriptions.emit(row.id, await version(row.id), 'SubscriptionCanceled', { reason, at: Date.now() }, audit)
+    if (input.at_period_end) {
+      if (collectionOf(row) !== 'invoice') throw new StoreError(409, 'not_invoice_collected', 'A provider collects this subscription: cancel at period end is the provider\'s to report')
+      if (!row.cancel_at_period_end) {
+        await subscriptions.emit(row.id, await version(row.id), 'SubscriptionCancelAtPeriodEndSet', { cancel_at_period_end: true, reason: input.reason, at: Date.now() }, audit)
+      }
+      return (await getSubscription(org_id, row.id))!
+    }
+    if (collectionOf(row) === 'invoice' && statusOf(row) === 'active') await closeForCancel(org_id, row, audit, invoicer)
+    await subscriptions.emit(row.id, await version(row.id), 'SubscriptionCanceled', { reason: input.reason, at: Date.now() }, audit)
     return (await getSubscription(org_id, row.id))!
   }
 
@@ -494,19 +647,19 @@ export function createStore(fb: FoldBase) {
   const priceText = (c: Charge, currency: string): string =>
     `${dec.major(c.unit_price.amount_cents)} ${currency} per ${c.unit_price.per_units === 1 ? '' : `${c.unit_price.per_units} `}${c.metric_code}`
   /**
-   * Rate a subscription's period: base fee + Σ(aggregated usage × charge). Read-only. The preview and the close are this one
-   * function. Each line is quantity × price computed exactly and rounded half up to whole cents once; the total is the base
-   * fee plus the rounded lines, so a line is what the invoice says it is. An archived plan or metric still rates the
-   * subscriptions that have it.
+   * What closing a subscription's period invoices. Read-only; the preview, the close and an immediate cancel are this one
+   * function. Each line is quantity × price computed exactly and rounded half up to whole cents once; the included usage
+   * is taken off the charges that draw on it. The fee is this period's own (prorated for a short period, nothing when it
+   * was invoiced in advance) plus, on an advance plan that goes on, the next period's. An archived plan or metric still
+   * rates the subscriptions that have it.
+   *
+   * `until`: the subscription ends then, so only that part of the period is charged. `last`: nothing follows this period.
    */
-  async function rateSubscriptionPeriod(org_id: string, ref: string, opts: { period?: number } = {}): Promise<PeriodRating> {
-    const sub = await subRowByRef(org_id, ref)
-    if (!sub) throw new StoreError(404, 'subscription_not_found', `Subscription not found: ${ref}`)
-    const plan = await getPlan(org_id, sub.plan_id)
-    if (!plan) throw new StoreError(404, 'plan_not_found', `Plan not found: ${sub.plan_id}`)
-    const period = opts.period ?? sub.current_period_start
+  async function computePeriod(org_id: string, sub: SubscriptionRow, plan: Plan, period: number, opts: { until?: number; last?: boolean } = {}) {
+    const current = period === sub.current_period_start
+    const end = current ? sub.current_period_end : periodEndFrom(sub, period)
     const { q } = scoped(org_id)
-    const lines: RatedLine[] = []
+    const rated: Array<Omit<RatedLine, 'covered_cents' | 'overage_cents'>> = []
     for (const charge of plan.charges) {
       const metric = await getMetric(org_id, charge.metric_code)
       const agg: Aggregation = metric?.aggregation ?? 'sum'
@@ -516,19 +669,73 @@ export function createStore(fb: FoldBase) {
       try { amount_cents = dec.lineCents(quantity, charge.unit_price.amount_cents, charge.unit_price.per_units) } catch (e) {
         throw new StoreError(422, 'amount_too_large', `${charge.metric_code}: ${(e as Error).message}`)
       }
-      lines.push({
+      rated.push({
         metric_code: charge.metric_code, aggregation: agg, quantity: dec.toNumber(quantity),
         unit_amount_cents: charge.unit_amount_cents, unit_price: charge.unit_price, unit_price_text: priceText(charge, plan.currency), amount_cents,
-      } as RatedLine)
+        draws_on_included: charge.draws_on_included, product_id: charge.product_id,
+      })
     }
+    const drawing = rated.filter((l) => l.draws_on_included)
+    const shares = splitIncluded(plan.included_usage_cents, drawing.map((l) => l.amount_cents))
+    const lines: RatedLine[] = rated.map((l) => {
+      const covered_cents = l.draws_on_included ? shares[drawing.indexOf(l)]! : 0
+      return { ...l, covered_cents, overage_cents: l.amount_cents - covered_cents }
+    })
+
     const invoice_attached = !!(await rowById(org_id, 'attachments', periodStreamId('attach', sub.id, period)))
-    const total_cents = invoice_attached ? 0 : plan.base_amount_cents + lines.reduce((s, l) => s + l.amount_cents, 0)
+    const proration = shortPeriod(sub, period, end, opts.until)
+    const base_amount_cents = invoice_attached || (await feeInvoiced(org_id, sub.id, period)) ? 0 : prorate(plan.base_amount_cents, proration)
+    // The next period's fee, in advance: only for a subscription that goes on.
+    const goesOn = !opts.last && opts.until === undefined && current && collectionOf(sub) === 'invoice' && statusOf(sub) === 'active' && !sub.cancel_at_period_end
+    const advance_fee_cents = goesOn && plan.bill_base === 'advance' ? plan.base_amount_cents : 0
+    const overage = invoice_attached ? 0 : lines.reduce((s, l) => s + l.overage_cents, 0)
     return {
       subscription_id: sub.id, plan_code: plan.code, currency: plan.currency,
       period, period_start: sub.current_period_start, period_end: sub.current_period_end,
-      base_amount_cents: plan.base_amount_cents, lines, total_cents, invoice_attached,
+      base_amount_cents, lines, total_cents: base_amount_cents + overage + advance_fee_cents,
+      included_usage_cents: plan.included_usage_cents, covered_cents: lines.reduce((s, l) => s + l.covered_cents, 0),
+      advance_fee_cents, proration, invoice_attached, end,
     }
   }
+  type Computed = Awaited<ReturnType<typeof computePeriod>>
+
+  /** The preview of what a period's close would bill. */
+  async function rateSubscriptionPeriod(org_id: string, ref: string, opts: { period?: number } = {}): Promise<PeriodRating> {
+    const sub = await subRowByRef(org_id, ref)
+    if (!sub) throw new StoreError(404, 'subscription_not_found', `Subscription not found: ${ref}`)
+    const plan = await getPlan(org_id, sub.plan_id)
+    if (!plan) throw new StoreError(404, 'plan_not_found', `Plan not found: ${sub.plan_id}`)
+    const { end: _end, ...rating } = await computePeriod(org_id, sub, plan, opts.period ?? sub.current_period_start)
+    return rating
+  }
+
+  /** The invoice lines of a computed period: the fee, the usage (above what is included) and the next fee in advance. */
+  function invoiceLines(sub: SubscriptionRow, plan: Plan, r: Computed): InvoiceLine[] {
+    const out: InvoiceLine[] = []
+    if (r.base_amount_cents > 0) {
+      const part = r.proration ? ` (${r.proration.days}/${r.proration.of_days} days)` : ''
+      out.push({ description: `${plan.code} base fee${part}`, quantity: 1, unit_price_cents: r.base_amount_cents, ...product(plan.product_id) })
+    }
+    for (const l of r.invoice_attached ? [] : r.lines) {
+      if (l.overage_cents <= 0) continue
+      const label = `${l.metric_code} (${l.quantity} ${l.aggregation})`
+      const included = r.included_usage_cents > 0 && l.draws_on_included
+      // A price in whole cents per unit: the line as it always was, unless invoice-service's own rounding of
+      // quantity × price would not land on the cents billing rated (a fractional quantity at a half-cent edge).
+      if (!included && l.unit_price.per_units === 1 && Math.round(l.quantity * l.unit_price.amount_cents) === l.amount_cents) {
+        out.push({ description: label, quantity: l.quantity, unit_price_cents: l.unit_price.amount_cents, ...product(l.product_id) })
+        continue
+      }
+      // Otherwise (a price per N units, an edge, or usage above the included): one line for the amount in whole cents,
+      // with the exact price in its text.
+      out.push({ description: `${label}${included ? ' usage above the included' : ''} @ ${l.unit_price_text}`, quantity: 1, unit_price_cents: l.overage_cents, ...product(l.product_id) })
+    }
+    if (r.advance_fee_cents > 0) out.push(advanceLine(plan, r.advance_fee_cents, r.end, periodEndFrom(sub, r.end), zoneOf(sub), null))
+    return out
+  }
+  /** What the close records per metric. */
+  const coveredUsage = (r: Computed): CoveredUsage[] =>
+    r.lines.map((l) => ({ metric_code: l.metric_code, total_cents: l.amount_cents, covered_cents: l.covered_cents, overage_cents: l.overage_cents }))
 
   /**
    * Bring a provider-collected subscription in line with the provider's view
@@ -619,16 +826,16 @@ export function createStore(fb: FoldBase) {
   }
 
   // ── period close (ADR-011 §3) ─────────────────────────────────────────────--
-  /** Deterministic per-(subscription, period) stream ids → one close, and one attached invoice, per period. */
-  function periodStreamId(kind: 'close' | 'attach', subscription_id: string, period: number): string {
+  /** Deterministic per-(subscription, period) stream ids → one close, one first fee and one attached invoice per period. */
+  function periodStreamId(kind: 'close' | 'fee' | 'attach', subscription_id: string, period: number): string {
     return createHash('sha256').update(`${kind}:${subscription_id}:${period}`).digest('hex')
   }
-  async function rowById<T>(org_id: string, table: 'closes' | 'attachments', id: string): Promise<T | null> {
+  async function rowById<T>(org_id: string, table: 'closes' | 'fees' | 'attachments', id: string): Promise<T | null> {
     const { q } = scoped(org_id)
     const res = await q.query<T>(table, { where: { id: { eq: id } }, limit: 1 })
     return res.rows[0] ?? null
   }
-  async function rowsOf<T>(org_id: string, table: 'closes' | 'attachments', subscription_id: string): Promise<T[]> {
+  async function rowsOf<T>(org_id: string, table: 'closes' | 'fees' | 'attachments', subscription_id: string): Promise<T[]> {
     const { q } = scoped(org_id)
     const res = await q.query<T>(table, { where: { subscription_id: { eq: subscription_id } }, limit: ALL })
     return res.rows
@@ -642,13 +849,80 @@ export function createStore(fb: FoldBase) {
     })
     return opts.status ? res.rows.filter((r) => statusOf(r) === opts.status) : res.rows
   }
+  /**
+   * Invoice a computed period and write its close marker. `period_end` is where what was billed ends. `raced`: a
+   * concurrent run wrote the marker first.
+   */
+  async function invoicePeriod(org_id: string, sub: SubscriptionRow, plan: Plan, r: Computed, o: { period_end: number; due_at?: number }, audit: Audit, invoicer: Invoicer) {
+    let invoice_id = ''
+    let invoice_number: number | null = null
+    if (r.total_cents > 0) {
+      const inv = await invoicer({
+        customer_id: sub.customer_id, currency: r.currency, lines: invoiceLines(sub, plan, r),
+        metadata: { billing_subscription_id: sub.id, billing_period_start: r.period },
+        ...(o.due_at !== undefined ? { due_at: o.due_at } : {}),
+      })
+      invoice_id = inv.id; invoice_number = inv.number
+    }
+    const { closes } = scoped(org_id)
+    let raced = false
+    try {
+      await closes.emit(periodStreamId('close', sub.id, r.period), 0, 'PeriodClosed', {
+        subscription_id: sub.id, period: r.period, invoice_id, total_cents: r.total_cents, currency: r.currency,
+        period_end: o.period_end,
+        ...(r.lines.length ? { usage: JSON.stringify(coveredUsage(r)) } : {}),
+        ...(r.advance_fee_cents > 0 ? { advance_period: r.end, advance_fee_cents: r.advance_fee_cents } : {}),
+        at: Date.now(),
+      }, audit)
+    } catch (e) {
+      if (!(e instanceof FoldBaseError && e.status === 409)) throw e
+      raced = true
+    }
+    return { invoice_id: invoice_id || null, invoice_number, raced }
+  }
+  /** Move a subscription whose current period has ended on: to the next period, or to its end if it asked for that. */
+  async function rollOrEnd(org_id: string, sub: SubscriptionRow, audit: Audit): Promise<void> {
+    const { subscriptions, version } = scoped(org_id)
+    try {
+      if (sub.cancel_at_period_end) {
+        await subscriptions.emit(sub.id, await version(sub.id), 'SubscriptionCanceled', { reason: sub.cancel_reason || 'canceled_at_period_end', at: Date.now() }, audit)
+      } else {
+        await subscriptions.emit(sub.id, await version(sub.id), 'SubscriptionPeriodRolled', { current_period_start: sub.current_period_end, current_period_end: periodEndFrom(sub, sub.current_period_end), at: Date.now() }, audit)
+      }
+    } catch (e) {
+      if (!(e instanceof FoldBaseError && e.status === 409)) throw e
+    }
+  }
+  /**
+   * An immediate cancel closes the current period up to now. Periods that ended and were never closed are invoiced whole
+   * first (nothing in advance for what follows). A period already closed (a forced close) stays as it was.
+   */
+  async function closeForCancel(org_id: string, row: SubscriptionRow, audit: Audit, invoicer: Invoicer): Promise<void> {
+    const plan = await getPlan(org_id, row.plan_id)
+    if (!plan) return // nothing to rate it with (a plan deleted before 1.2.0): it can still be ended
+    const closed = (sub: SubscriptionRow) => rowById(org_id, 'closes', periodStreamId('close', sub.id, sub.current_period_start))
+    let sub = row
+    const now = Date.now()
+    while (sub.current_period_end <= now) {
+      if (!(await closed(sub))) {
+        const r = await computePeriod(org_id, sub, plan, sub.current_period_start, { last: true })
+        await invoicePeriod(org_id, sub, plan, r, { period_end: sub.current_period_end }, audit, invoicer)
+      }
+      if (sub.cancel_at_period_end) return // it ended there
+      await rollOrEnd(org_id, sub, audit)
+      const next = (await subRowByRef(org_id, sub.id))!
+      if (next.current_period_start === sub.current_period_start) throw new StoreError(409, 'conflict', 'Subscription changed concurrently — retry')
+      sub = next
+    }
+    if (await closed(sub)) return
+    const r = await computePeriod(org_id, sub, plan, sub.current_period_start, { until: now })
+    await invoicePeriod(org_id, sub, plan, r, { period_end: Math.max(sub.current_period_start, now) }, audit, invoicer)
+  }
   /** Close one subscription's current period: rate → invoice → marker → roll. Each
    *  step is guarded so a re-run (or a resumed crash) converges to one invoice. */
   async function closeOne(org_id: string, sub: SubscriptionRow, opts: { due_at?: number; as_of: number }, audit: Audit, invoicer: Invoicer): Promise<CloseResult> {
     const period = sub.current_period_start
-    const markerId = periodStreamId('close', sub.id, period)
-    const existing = await rowById<CloseRow>(org_id, 'closes', markerId)
-    const { closes, subscriptions, version } = scoped(org_id)
+    const existing = await rowById<CloseRow>(org_id, 'closes', periodStreamId('close', sub.id, period))
     let invoice_id: string | null = existing ? (existing.invoice_id || null) : null
     let invoice_number: number | null = null
     let total_cents = existing?.total_cents ?? 0
@@ -657,52 +931,22 @@ export function createStore(fb: FoldBase) {
     let attached = false
 
     if (!existing) {
-      const rating = await rateSubscriptionPeriod(org_id, sub.id, { period })
-      total_cents = rating.total_cents; currency = rating.currency
-      attached = rating.invoice_attached // the period has its invoice: total 0, none is raised
-      if (rating.total_cents > 0) {
-        const lines: Array<{ description: string; quantity: number; unit_price_cents: number }> = []
-        if (rating.base_amount_cents > 0) lines.push({ description: `${rating.plan_code} base fee`, quantity: 1, unit_price_cents: rating.base_amount_cents })
-        for (const l of rating.lines) {
-          if (l.amount_cents <= 0) continue
-          const label = `${l.metric_code} (${l.quantity} ${l.aggregation})`
-          if (l.unit_price.per_units === 1) {
-            // A price in whole cents per unit: the line as it always was, unless invoice-service's own rounding of
-            // quantity × price would not land on the cents billing rated (a fractional quantity at a half-cent edge).
-            if (Math.round(l.quantity * l.unit_price.amount_cents) === l.amount_cents) {
-              lines.push({ description: label, quantity: l.quantity, unit_price_cents: l.unit_price.amount_cents })
-              continue
-            }
-          }
-          // A price per N units, or an edge: one line for the rated total in whole cents, with the exact price in its text.
-          lines.push({ description: `${label} @ ${l.unit_price_text}`, quantity: 1, unit_price_cents: l.amount_cents })
-        }
-        const inv = await invoicer({
-          customer_id: sub.customer_id, currency: rating.currency, lines, metadata: { billing_subscription_id: sub.id, billing_period_start: period },
-          ...(opts.due_at !== undefined ? { due_at: opts.due_at } : {}),
-        })
-        invoice_id = inv.id; invoice_number = inv.number
-      }
-      try {
-        await closes.emit(markerId, 0, 'PeriodClosed', { subscription_id: sub.id, period, invoice_id: invoice_id ?? '', total_cents, currency, period_end: sub.current_period_end, at: Date.now() }, audit)
-      } catch (e) {
-        if (!(e instanceof FoldBaseError && e.status === 409)) throw e
-        wasClosed = true // a concurrent run closed it first
-      }
+      const plan = await getPlan(org_id, sub.plan_id)
+      if (!plan) throw new StoreError(404, 'plan_not_found', `Plan not found: ${sub.plan_id}`)
+      const r = await computePeriod(org_id, sub, plan, period)
+      total_cents = r.total_cents; currency = r.currency
+      const done = await invoicePeriod(org_id, sub, plan, r, { period_end: sub.current_period_end, ...(opts.due_at !== undefined ? { due_at: opts.due_at } : {}) }, audit, invoicer)
+      invoice_id = done.invoice_id; invoice_number = done.invoice_number
+      wasClosed = done.raced // a concurrent run closed it first
+      attached = r.invoice_attached && !invoice_id // the period has its invoice: none is raised for it
     }
 
-    // Roll forward ONLY once the period has actually ended. This keeps `--force`
+    // Roll forward (or end it) ONLY once the period has actually ended. This keeps `--force`
     // idempotent: a forced close of a not-yet-ended period invoices it but does NOT
     // advance, so a repeat force hits the existing marker and skips (no second invoice,
     // no double month-jump). A naturally-due period (end ≤ now) still rolls, and the
     // resumable-crash case (marker committed, roll didn't) re-rolls on the next run.
-    if (sub.current_period_end <= opts.as_of && sub.current_period_start === period && statusOf(sub) === 'active') {
-      try {
-        await subscriptions.emit(sub.id, await version(sub.id), 'SubscriptionPeriodRolled', { current_period_start: sub.current_period_end, current_period_end: addMonth(sub.current_period_end, new Date(sub.started_at).getUTCDate()), at: Date.now() }, audit)
-      } catch (e) {
-        if (!(e instanceof FoldBaseError && e.status === 409)) throw e
-      }
-    }
+    if (sub.current_period_end <= opts.as_of && statusOf(sub) === 'active') await rollOrEnd(org_id, sub, audit)
     return { subscription_id: sub.id, subscription_short_id: sub.short_id, period, invoice_id, invoice_number, total_cents, currency, status: wasClosed ? 'skipped' : 'closed', ...(wasClosed ? { reason: 'already_closed' } : attached ? { reason: 'invoice_attached' } : {}) }
   }
   /** Walk due active subscriptions and close each period. Idempotent + resumable. */
@@ -731,7 +975,7 @@ export function createStore(fb: FoldBase) {
   }
 
   // ── a subscription's invoices (1.3.0) ─────────────────────────────────────--
-  /** The invoices of a subscription's periods, the newest period first: those its closes raised and the attached ones. */
+  /** The invoices of a subscription's periods, the newest period first: its closes', its first advance fee, the attached. */
   async function listSubscriptionInvoices(org_id: string, ref: string, page: PageInput = {}): Promise<SubscriptionInvoice[]> {
     const sub = await subRowByRef(org_id, ref)
     if (!sub) throw new StoreError(404, 'subscription_not_found', `Subscription not found: ${ref}`)
@@ -740,35 +984,47 @@ export function createStore(fb: FoldBase) {
       .map((c) => ({
         period_start: c.period,
         // A close from before 1.3.0 does not say where its period ended.
-        period_end: c.period_end ?? (c.period === sub.current_period_start ? sub.current_period_end : overflowingMonth(c.period)),
+        period_end: c.period_end ?? (c.period === sub.current_period_start ? sub.current_period_end : per.overflowingMonth(c.period)),
         invoice_id: c.invoice_id, total_cents: c.total_cents, currency: c.currency, kind: 'close',
       }))
-    const attached: SubscriptionInvoice[] = (await rowsOf<AttachmentRow>(org_id, 'attachments', sub.id))
-      .map((r) => ({ period_start: r.period, period_end: r.period_end, invoice_id: r.invoice_id, total_cents: r.total_cents, currency: r.currency, kind: 'attached' }))
-    return pageOfList([...closed, ...attached].sort((a, b) => b.period_start - a.period_start || a.kind.localeCompare(b.kind)), page)
+    const marked = (r: AttachmentRow | FeeRow, kind: 'fee' | 'attached'): SubscriptionInvoice =>
+      ({ period_start: r.period, period_end: r.period_end, invoice_id: r.invoice_id, total_cents: r.total_cents, currency: r.currency, kind })
+    const fees = (await rowsOf<FeeRow>(org_id, 'fees', sub.id)).map((r) => marked(r, 'fee'))
+    const attached = (await rowsOf<AttachmentRow>(org_id, 'attachments', sub.id)).map((r) => marked(r, 'attached'))
+    return pageOfList([...closed, ...fees, ...attached].sort((a, b) => b.period_start - a.period_start || a.kind.localeCompare(b.kind)), page)
   }
   /** Attach an invoice issued elsewhere to one of the subscription's periods, or to a month before the first. One invoice per period. */
   async function attachInvoice(org_id: string, ref: string, input: AttachInput, audit: Audit, find: (ref: string) => Promise<FoundInvoice>): Promise<SubscriptionInvoice> {
     const sub = await subRowByRef(org_id, ref)
     if (!sub) throw new StoreError(404, 'subscription_not_found', `Subscription not found: ${ref}`)
-    // The periods billing knows: those it closed and the current one. Start → end.
-    const periods = new Map((await rowsOf<CloseRow>(org_id, 'closes', sub.id)).map((c) => [c.period, c.period_end ?? overflowingMonth(c.period)]))
+    // The periods billing knows: those it closed, the one its first advance fee is for and the current one. Start → end.
+    const periods = new Map((await rowsOf<CloseRow>(org_id, 'closes', sub.id)).map((c) => [c.period, c.period_end ?? per.overflowingMonth(c.period)]))
+    for (const f of await rowsOf<FeeRow>(org_id, 'fees', sub.id)) if (!periods.has(f.period)) periods.set(f.period, f.period_end)
     periods.set(sub.current_period_start, sub.current_period_end)
+    // The first period is where the subscription started (a provider may report a current period from before that).
+    const first = Math.min(sub.started_at, ...periods.keys())
+    const anchor = anchorOf(sub)
+    // An anchored subscription with a start date in the past has periods between it and the current one that were never
+    // created or invoiced: its cycle names them all the same.
+    if (anchor) {
+      for (let t = first; t < sub.current_period_start; t = periodEndFrom(sub, t)) if (!periods.has(t)) periods.set(t, periodEndFrom(sub, t))
+    }
     const known = [...periods.keys()].sort((a, b) => b - a)
-    // And the months before the first one, stepped back from its start on its day. No close ever reaches them.
-    // The first is where the subscription started (a provider may report a current period from before that).
-    const first = Math.min(sub.started_at, ...known)
+    // And the months before the first one, stepped back from it: on its day, or from anchor to anchor. No close ever
+    // reaches them.
     let earliest = first
     for (let n = 1; n <= HISTORY_MONTHS; n++) {
-      const s = monthsBefore(first, n)
+      const s = anchor ? per.boundaryBeforeDate(anchor, earliest) : per.monthsBefore(first, n)
       periods.set(s, earliest)
       earliest = s
     }
+    const zone = zoneOf(sub)
+    const dateOf = (ms: number) => per.dateOf(ms, zone)
     // Epoch ms names a period by its start; a date, the period that contains it (the one starting that day first).
     const wanted = input.period_start
     let start: number | undefined
     if (typeof wanted === 'number') start = periods.has(wanted) ? wanted : undefined
-    else if (!Number.isNaN(Date.parse(wanted)) && dateOf(Date.parse(wanted)) === wanted) { // 2027-02-30 is no date
+    else if (per.parseDate(wanted)) { // 2027-02-30 is no date
       const p = [...periods.keys()].sort((a, b) => b - a).find((s) => dateOf(s) <= wanted)
       if (p !== undefined && (dateOf(p) === wanted || wanted < dateOf(periods.get(p)!))) start = p
     }
@@ -781,7 +1037,7 @@ export function createStore(fb: FoldBase) {
     const taken = () => new StoreError(409, 'period_already_invoiced', `The period starting ${dateOf(start)} already has an invoice`)
     const close = await rowById<CloseRow>(org_id, 'closes', periodStreamId('close', sub.id, start))
     const id = periodStreamId('attach', sub.id, start)
-    if (close?.invoice_id || (await rowById(org_id, 'attachments', id))) throw taken()
+    if (close?.invoice_id || (await rowById(org_id, 'attachments', id)) || (await feeInvoiced(org_id, sub.id, start))) throw taken()
 
     const invoice = await find(input.invoice_id)
     if (invoice.status === 'draft') throw new StoreError(409, 'invoice_is_draft', 'A draft is not an invoice yet: finalize it first')

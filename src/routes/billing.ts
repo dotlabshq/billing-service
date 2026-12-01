@@ -13,20 +13,26 @@ import { StoreError, pageOfList, type Store, type Invoicer, type FoundInvoice, t
 const Agg = z.enum(['count', 'sum', 'max'])
 const UnitPrice = z.object({ amount_cents: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER), per_units: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER) })
 // A price in whole cents per unit, or an exact price per N units: one of the two, never both (the store checks it again).
-const ChargeSchema = z.object({ metric_code: z.string().min(1), unit_amount_cents: z.number().int().min(0).optional(), unit_price: UnitPrice.optional() })
+const ChargeSchema = z.object({ metric_code: z.string().min(1), unit_amount_cents: z.number().int().min(0).optional(), unit_price: UnitPrice.optional(), draws_on_included: z.boolean().optional(), product_id: z.string().min(1).max(200).optional() })
   .refine((c) => (c.unit_amount_cents === undefined) !== (c.unit_price === undefined), { message: 'Give unit_amount_cents or unit_price, not both and not neither' })
 
 /** Limits as data: free-form keys, non-negative integers, null = unlimited (the store checks the same, and stores nothing otherwise). */
 const Limits = z.record(z.string().regex(/^[a-z][a-z0-9_]{0,31}$/), z.number().int().min(0).nullable())
   .refine((l) => Object.keys(l).length <= 32, { message: 'At most 32 limits' })
+/** A catalog product id. billing passes it onto invoice lines and does not check it against a catalog. */
+const ProductId = z.string().min(1).max(200)
+const BillBase = z.enum(['arrears', 'advance'])
 const SubLimits = z.object({ limits_override: Limits.nullable() })
 
 const CreateMetric = z.object({ code: z.string().min(1), name: z.string().min(1), aggregation: Agg, unit: z.string().optional() })
 const UpdateMetric = z.object({ name: z.string().min(1).optional(), aggregation: Agg.optional(), unit: z.string().optional() }).refine((d) => Object.keys(d).length > 0, { message: 'Provide a field' })
-const CreatePlan = z.object({ code: z.string().min(1), name: z.string().min(1), currency: z.string().length(3), interval: z.enum(['monthly']).optional(), base_amount_cents: z.number().int().min(0).optional(), charges: z.array(ChargeSchema).optional(), limits: Limits.optional() })
-const UpdatePlan = z.object({ name: z.string().min(1).optional(), base_amount_cents: z.number().int().min(0).optional(), charges: z.array(ChargeSchema).optional(), limits: Limits.optional() }).refine((d) => Object.keys(d).length > 0, { message: 'Provide a field' })
-const CreateSub = z.object({ customer_id: z.string().min(1), plan_id: z.string().min(1), collection: z.enum(['invoice', 'provider']).optional() })
-const CancelSub = z.object({ reason: z.string().optional() })
+const CreatePlan = z.object({ code: z.string().min(1), name: z.string().min(1), currency: z.string().length(3), interval: z.enum(['monthly']).optional(), base_amount_cents: z.number().int().min(0).optional(), charges: z.array(ChargeSchema).optional(), limits: Limits.optional(), included_usage_cents: z.number().int().min(0).optional(), bill_base: BillBase.optional(), product_id: ProductId.optional() })
+const UpdatePlan = z.object({ name: z.string().min(1).optional(), base_amount_cents: z.number().int().min(0).optional(), charges: z.array(ChargeSchema).optional(), limits: Limits.optional(), included_usage_cents: z.number().int().min(0).optional(), bill_base: BillBase.optional(), product_id: ProductId.nullable().optional() }).refine((d) => Object.keys(d).length > 0, { message: 'Provide a field' })
+const CreateSub = z.object({
+  customer_id: z.string().min(1), plan_id: z.string().min(1), collection: z.enum(['invoice', 'provider']).optional(),
+  billing_anchor_day: z.number().int().min(1).max(31).optional(), start_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+}).refine((d) => d.billing_anchor_day === undefined || d.start_date === undefined, { message: 'Give billing_anchor_day or start_date, not both' })
+const CancelSub = z.object({ reason: z.string().optional(), at_period_end: z.boolean().optional() })
 const ChangePlan = z.object({ plan_id: z.string().min(1) })
 const AttachInvoice = z.object({ invoice_id: z.string().min(1), period_start: z.union([z.number().int(), z.string().regex(/^\d{4}-\d{2}-\d{2}$/)]) })
 const ProviderState = z.object({
@@ -163,7 +169,25 @@ export function billingRouter(store: Store, orgBaseUrl: string, customersBaseUrl
       throw new StoreError(502, 'invoice_unavailable', (e as Error).message)
     }
   }
-  /** The close's lock, also taken by an attach: the two must not decide one period's invoice at the same moment. */
+  /** Raise and finalize one invoice, as the caller. */
+  const invoicerFor = (org_id: string, token: string): Invoicer => {
+    const invoices = invoicesFor(org_id, token)
+    return async (o) => {
+      const draft = await invoices.create({ customer_id: o.customer_id, currency: o.currency, lines: o.lines, metadata: o.metadata })
+      const fin = await invoices.finalize(draft.id, o.due_at !== undefined ? { due_at: o.due_at } : {})
+      return { id: fin.id, number: fin.number }
+    }
+  }
+  /** The organization's time zone is the one it numbers its invoices in; UTC while it has not set one. */
+  async function orgTimeZone(org_id: string, token: string): Promise<string> {
+    try {
+      return (await invoicesFor(org_id, token).getNumbering())?.time_zone || 'UTC'
+    } catch (e) {
+      // Guessing would put the subscription's boundaries on the wrong day for good.
+      throw new StoreError(502, 'invoice_unavailable', `The organization's time zone could not be read from invoice-service: ${(e as Error).message}`)
+    }
+  }
+  /** The close's lock, also taken by a cancel and an attach: no two of them decide one period's invoice at once. */
   async function locked<T>(org_id: string, run: (configured: boolean) => Promise<T>): Promise<T> {
     // No cache means no lock, in production too: the close still runs and its
     // report says `locked: false`. The marker keeps a re-run from invoicing twice;
@@ -217,8 +241,14 @@ export function billingRouter(store: Store, orgBaseUrl: string, customersBaseUrl
   app.post('/subscriptions', subscribe, body(CreateSub), async (c) => {
     const input = c.req.valid('json')
     const customer = await resolveCustomer(orgOf(c), realmOf(c), input.customer_id).catch(fail)
-    const subscription = await store.createSubscription(orgOf(c), { customer_id: customer.id, customer_name: customer.name, plan_ref: input.plan_id, ...(input.collection ? { collection: input.collection } : {}) }, auditOf(c, { org_id: orgOf(c) })).catch(fail)
-    return c.json({ subscription }, 201)
+    const anchored = input.billing_anchor_day !== undefined || input.start_date !== undefined
+    const time_zone = anchored ? await orgTimeZone(orgOf(c), realmOf(c)) : undefined
+    const created = await store.createSubscription(orgOf(c), {
+      customer_id: customer.id, customer_name: customer.name, plan_ref: input.plan_id, collection: input.collection,
+      billing_anchor_day: input.billing_anchor_day, start_date: input.start_date, time_zone,
+    }, auditOf(c, { org_id: orgOf(c) }), invoicerFor(orgOf(c), realmOf(c))).catch(fail)
+    // `{ subscription }`, and `warning` when a first advance fee could not be invoiced.
+    return c.json(created, 201)
   })
   // A deal with one customer: limits that win over the plan's. The price list's permission, not the member's.
   app.patch('/subscriptions/:ref', configure, body(SubLimits), async (c) => {
@@ -226,7 +256,14 @@ export function billingRouter(store: Store, orgBaseUrl: string, customersBaseUrl
     return c.json({ subscription })
   })
   app.post('/subscriptions/:ref/cancel', subscribe, body(CancelSub), async (c) => {
-    const subscription = await store.cancelSubscription(orgOf(c), c.req.param('ref'), c.req.valid('json').reason ?? '', auditOf(c, { org_id: orgOf(c) })).catch(fail)
+    const org_id = orgOf(c)
+    const { reason, at_period_end } = c.req.valid('json')
+    const raise = invoicerFor(org_id, realmOf(c))
+    // An immediate cancel invoices first: invoice-service failing leaves the subscription as it was, to be retried.
+    const invoicer: Invoicer = (o) => raise(o).catch((e: unknown) => {
+      throw new StoreError(502, 'invoice_failed', `The current period could not be invoiced, so nothing was canceled: ${(e as Error).message}`)
+    })
+    const subscription = await locked(org_id, () => store.cancelSubscription(org_id, c.req.param('ref'), { reason: reason ?? '', at_period_end }, auditOf(c, { org_id }), invoicer).catch(fail))
     return c.json({ subscription })
   })
 
@@ -297,12 +334,7 @@ export function billingRouter(store: Store, orgBaseUrl: string, customersBaseUrl
   // period close — rate due subscription-periods → finalized invoices (idempotent, locked)
   app.post('/close', close, body(CloseBody), async (c) => {
     const org_id = orgOf(c)
-    const invoices = invoicesFor(org_id, realmOf(c))
-    const invoicer: Invoicer = async (o) => {
-      const draft = await invoices.create({ customer_id: o.customer_id, currency: o.currency, lines: o.lines, metadata: o.metadata })
-      const fin = await invoices.finalize(draft.id, o.due_at !== undefined ? { due_at: o.due_at } : {})
-      return { id: fin.id, number: fin.number }
-    }
+    const invoicer = invoicerFor(org_id, realmOf(c))
     const report = await locked(org_id, async (configured) => {
       const { closed, skipped } = await store.closePeriods(org_id, c.req.valid('json'), auditOf(c, { org_id }), invoicer).catch(fail)
       return { locked: configured, closed, skipped }

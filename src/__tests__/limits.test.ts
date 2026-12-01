@@ -57,7 +57,7 @@ describe('a plan\'s limits', () => {
     ]
     const before = await events()
     for (const l of bad) {
-      expect((await app.post('/api/plans', { code: 'x', name: 'X', currency: 'EUR', limits: l })).status, JSON.stringify(l).slice(0, 60)).toBe(400)
+      expect((await app.post('/api/plans', { code: 'xx', name: 'X', currency: 'EUR', limits: l })).status, JSON.stringify(l).slice(0, 60)).toBe(400)
     }
     await plan('ok', { a: 1 })
     const afterOk = await events()
@@ -174,9 +174,9 @@ describe('events', () => {
 
   it('a raw PlanLimitsSet appended beside the service folds the same as one it wrote', async () => {
     await plan('a', { projects: 3 })
-    await append('p-raw', 0, 'PlanCreated', { code: 'b', name: 'b', currency: 'EUR', interval: 'monthly', base_amount_cents: 0, charges: '[]', short_id: 'shp02', at: 5 }, 'plan')
+    await append('p-raw', 0, 'PlanCreated', { code: 'bb', name: 'b', currency: 'EUR', interval: 'monthly', base_amount_cents: 0, charges: '[]', short_id: 'shp02', at: 5 }, 'plan')
     await append('p-raw', 1, 'PlanLimitsSet', { limits: '{"projects":3}', at: 6 }, 'plan')
-    expect((await json(await app.get('/api/plans/b'))).plan.limits).toEqual({ projects: 3 })
+    expect((await json(await app.get('/api/plans/bb'))).plan.limits).toEqual({ projects: 3 })
   })
 
   it('a stored value that is not a valid map reads as none, never as an error', async () => {
@@ -210,7 +210,7 @@ describe('limits are the price list\'s: billing.configure', () => {
     await plan('team', { projects: 5 })
     const s = await sub('cus_1', 'team')
     const routes: Array<() => Response | Promise<Response>> = [
-      () => call('POST', '/api/plans', k.token(), { code: 'n', name: 'N', currency: 'EUR', limits: { a: 1 } }),
+      () => call('POST', '/api/plans', k.token(), { code: 'nn', name: 'N', currency: 'EUR', limits: { a: 1 } }),
       () => call('PATCH', '/api/plans/team', k.token(), { limits: { a: 1 } }),
       () => call('PATCH', `/api/subscriptions/${s.id}`, k.token(), { limits_override: { a: 1 } }),
     ]
@@ -235,7 +235,7 @@ describe('limits are the price list\'s: billing.configure', () => {
 
   it('the stored events carry the writer\'s envelope', async () => {
     const t = makeToken(USER)
-    expect((await call('POST', '/api/plans', t, { code: 'n', name: 'N', currency: 'EUR', limits: { a: 1 } })).status).toBe(201)
+    expect((await call('POST', '/api/plans', t, { code: 'nn', name: 'N', currency: 'EUR', limits: { a: 1 } })).status).toBe(201)
     const all = (await raw().readAll({ limit: 100 })) as unknown as Array<{ type: string; actor?: string; metadata?: { audit?: Record<string, unknown> } }>
     const e = all.find((x) => x.type === 'PlanLimitsSet')!
     expect(e.actor).toBe(`user:${USER}`)

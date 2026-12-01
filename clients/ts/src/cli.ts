@@ -31,8 +31,31 @@ function toCents(amount: string, flag: string): number {
   if (Math.abs(cents - n * 100) > 1e-6) fatal(`${flag} has sub-cent precision: '${amount}'`)
   return cents
 }
+type ChargeSpec = { metric_code: string; unit_amount_cents?: number; unit_price?: { amount_cents: number; per_units: number }; draws_on_included?: boolean; product_id?: string }
+/** The charges of `--charge` and `--flat-charge`, each with the product `--charge-product metric=id` names for it. */
+function chargesOf(o: { charge?: string[]; flatCharge?: string[]; chargeProduct?: string[] }): ChargeSpec[] {
+  const charges = [...(o.charge ?? []).map(parseCharge), ...(o.flatCharge ?? []).map((s) => ({ ...parseCharge(s), draws_on_included: false }))]
+  for (const pair of o.chargeProduct ?? []) {
+    const i = pair.indexOf('=')
+    const metric_code = pair.slice(0, i).trim(), product_id = pair.slice(i + 1).trim()
+    if (i < 0 || !metric_code || !product_id) fatal(`--charge-product expects "metric_code=product_id", got '${pair}'`)
+    const of = charges.filter((c) => c.metric_code === metric_code)
+    if (!of.length) fatal(`--charge-product '${metric_code}': no --charge or --flat-charge for that metric`)
+    for (const c of of) c.product_id = product_id
+  }
+  return charges
+}
+function billBase(v: string): string {
+  if (v !== 'arrears' && v !== 'advance') fatal(`--bill-base is arrears or advance, got '${v}'`)
+  return v
+}
+type PlanOpts = { charge?: string[]; flatCharge?: string[]; chargeProduct?: string[]; included?: string; billBase?: string; product?: string }
+const FLAT_HELP = 'A charge the included usage does not pay for, same form as --charge (repeatable)'
+const CHARGE_PRODUCT_HELP = '"metric_code=product_id": the catalog product of that charge\'s invoice lines (repeatable)'
+const INCLUDED_HELP = 'Usage included in the fee each period, as an amount, e.g. 5.00'
+const BILL_BASE_HELP = 'arrears (fee invoiced at the period close) | advance (when the period opens)'
 /** `"<metric_code>:<unitPrice>"` → a charge. */
-function parseCharge(spec: string): { metric_code: string; unit_amount_cents?: number; unit_price?: { amount_cents: number; per_units: number } } {
+function parseCharge(spec: string): ChargeSpec {
   const i = spec.lastIndexOf(':')
   if (i < 0) fatal(`--charge expects "metric_code:unitPrice" or "metric_code:price/per_units", got '${spec}'`)
   const metric_code = spec.slice(0, i).trim()
@@ -47,7 +70,7 @@ function parseCharge(spec: string): { metric_code: string; unit_amount_cents?: n
 }
 
 type MetricRow = { id: string; short_id: string; code: string; name: string; aggregation: string; unit: string | null }
-type PlanRow = { id: string; short_id: string; code: string; name: string; currency: string; base_amount_cents: number; charges: Array<{ metric_code: string; unit_amount_cents: number; unit_price?: { amount_cents: number; per_units: number } }> }
+type PlanRow = { id: string; short_id: string; code: string; name: string; currency: string; base_amount_cents: number; charges: Array<{ metric_code: string; unit_amount_cents: number; unit_price?: { amount_cents: number; per_units: number }; draws_on_included?: boolean; product_id?: string | null }>; included_usage_cents?: number; bill_base?: string; product_id?: string | null }
 
 // ── metrics ─────────────────────────────────────────────────────────────────
 function metricsCommand(http: ApiClient, cli: string): Command {
@@ -123,8 +146,18 @@ function plansCommand(http: ApiClient, cli: string): Command {
     .requiredOption('--currency <cur>', 'ISO-4217 currency')
     .option('--base <amount>', 'Recurring base fee, e.g. 29.00', '0')
     .option('--charge <spec...>', 'Usage charge "metric_code:unitPrice" or "metric_code:price/per_units", e.g. ru_minutes:1.00/21900 (repeatable)')
-    .action(async (o: { code: string; name: string; currency: string; base: string; charge?: string[] }) => {
-      const body = { code: o.code, name: o.name, currency: o.currency, base_amount_cents: toCents(o.base, '--base'), charges: (o.charge ?? []).map(parseCharge) }
+    .option('--flat-charge <spec...>', FLAT_HELP)
+    .option('--charge-product <pair...>', CHARGE_PRODUCT_HELP)
+    .option('--included <amount>', INCLUDED_HELP)
+    .option('--bill-base <when>', BILL_BASE_HELP)
+    .option('--product <id>', 'The catalog product of the base fee\'s invoice line')
+    .action(async (o: { code: string; name: string; currency: string; base: string } & PlanOpts) => {
+      const body = {
+        code: o.code, name: o.name, currency: o.currency, base_amount_cents: toCents(o.base, '--base'), charges: chargesOf(o),
+        ...(o.included !== undefined ? { included_usage_cents: toCents(o.included, '--included') } : {}),
+        ...(o.billBase !== undefined ? { bill_base: billBase(o.billBase) } : {}),
+        ...(o.product !== undefined ? { product_id: o.product } : {}),
+      }
       const res = await http.post<{ plan: PlanRow }>('/plans', body).catch(die)
       success(`Plan created: ${res.plan.code}`); kv([['id', res.plan.short_id], ['code', res.plan.code], ['base', fmtMoney(res.plan.base_amount_cents, res.plan.currency)], ['charges', String(res.plan.charges.length)]])
     }))
@@ -133,20 +166,27 @@ function plansCommand(http: ApiClient, cli: string): Command {
       const res = await http.get<{ plan: PlanRow }>(`/plans/${ref}`).catch(die)
       const p = res.plan
       printOutput(p as unknown as Record<string, unknown>, o.output, () => {
-        kv([['id', p.short_id], ['code', p.code], ['name', p.name], ['base', fmtMoney(p.base_amount_cents, p.currency)], ['full_id', p.id]])
+        kv([['id', p.short_id], ['code', p.code], ['name', p.name], ['base', fmtMoney(p.base_amount_cents, p.currency)], ['billed', `in ${p.bill_base ?? 'arrears'}`], ['included usage', fmtMoney(p.included_usage_cents ?? 0, p.currency)], ['product', p.product_id ?? '—'], ['full_id', p.id]])
         if (p.charges.length) {
           console.log(`  ${clr.dim}── charges ──${clr.reset}`)
-          table(p.charges, [{ key: 'metric_code', label: 'METRIC' }, { key: 'unit_amount_cents', label: 'UNIT PRICE', fmt: (v, r) => { const c = r as PlanRow['charges'][number]; return c.unit_price && c.unit_price.per_units > 1 ? `${fmtMoney(c.unit_price.amount_cents, p.currency)} / ${c.unit_price.per_units}` : fmtMoney(v as number, p.currency) } }] as ColDef<PlanRow['charges'][number]>[])
+          table(p.charges, [{ key: 'metric_code', label: 'METRIC' }, { key: 'unit_amount_cents', label: 'UNIT PRICE', fmt: (v, r) => { const c = r as PlanRow['charges'][number]; return c.unit_price && c.unit_price.per_units > 1 ? `${fmtMoney(c.unit_price.amount_cents, p.currency)} / ${c.unit_price.per_units}` : fmtMoney(v as number, p.currency) } }, { key: 'draws_on_included', label: 'FROM INCLUDED', fmt: (v) => (v === false ? 'no' : 'yes') }, { key: 'product_id', label: 'PRODUCT', fmt: (v) => (v as string) ?? '—' }] as ColDef<PlanRow['charges'][number]>[])
         }
       }, 'code')
     }))
-  cmd.addCommand(new Command('update').argument('<ref>').description('Update a plan (--charge replaces all charges)')
+  cmd.addCommand(new Command('update').argument('<ref>').description('Update a plan (--charge / --flat-charge replace all charges)')
     .option('--name <name>').option('--base <amount>').option('--charge <spec...>')
-    .action(async (ref: string, o: { name?: string; base?: string; charge?: string[] }) => {
+    .option('--flat-charge <spec...>', FLAT_HELP).option('--charge-product <pair...>', CHARGE_PRODUCT_HELP)
+    .option('--included <amount>', INCLUDED_HELP).option('--bill-base <when>', BILL_BASE_HELP)
+    .option('--product <id>', 'The base fee\'s catalog product ("none" clears it)')
+    .action(async (ref: string, o: { name?: string; base?: string } & PlanOpts) => {
       const body: Record<string, unknown> = {}
       if (o.name !== undefined) body['name'] = o.name
       if (o.base !== undefined) body['base_amount_cents'] = toCents(o.base, '--base')
-      if (o.charge !== undefined) body['charges'] = o.charge.map(parseCharge)
+      if (o.charge !== undefined || o.flatCharge !== undefined) body['charges'] = chargesOf(o)
+      else if (o.chargeProduct !== undefined) fatal('--charge-product goes with the charges: send --charge / --flat-charge too')
+      if (o.included !== undefined) body['included_usage_cents'] = toCents(o.included, '--included')
+      if (o.billBase !== undefined) body['bill_base'] = billBase(o.billBase)
+      if (o.product !== undefined) body['product_id'] = o.product === 'none' ? null : o.product
       if (!Object.keys(body).length) { warn('Provide a field to update.'); return }
       const res = await http.patch<{ plan: PlanRow }>(`/plans/${ref}`, body).catch(die)
       success('Plan updated.'); kv([['code', res.plan.code]])
@@ -161,6 +201,7 @@ type SubRow = {
   id: string; short_id: string; customer_name: string | null; customer_id: string; plan_code: string; status: string; currency: string
   current_period_start: number; current_period_end: number
   collection?: string; provider?: string | null; provider_ref?: string | null; cancel_at_period_end?: boolean; ended_reason?: string | null
+  billing_anchor_day?: number | null; time_zone?: string | null
 }
 type SubInvoiceRow = { period_start: number; period_end: number; invoice_id: string; total_cents: number; currency: string; kind: string; number_text?: string | null; payment_status?: string; invoice_unavailable?: boolean }
 function subscriptionsCommand(http: ApiClient, cli: string): Command {
@@ -198,9 +239,19 @@ function subscriptionsCommand(http: ApiClient, cli: string): Command {
     .requiredOption('--customer <ref>', 'Customer id / short_id / external_id')
     .requiredOption('--plan <ref>', 'Plan id / short_id / code')
     .option('--collection <who>', 'invoice (default) — billed at period close · provider — a payment provider collects; a paid plan waits, incomplete, for checkout')
-    .action(async (o: { customer: string; plan: string; collection?: string }) => {
+    .option('--anchor-day <day>', 'Day of the month periods start on, 1-31 (invoice collection)')
+    .option('--start-date <date>', 'YYYY-MM-DD the subscription began, not in the future; its day is the anchor. No past period is invoiced')
+    .action(async (o: { customer: string; plan: string; collection?: string; anchorDay?: string; startDate?: string }) => {
       if (o.collection && o.collection !== 'invoice' && o.collection !== 'provider') fatal('--collection is invoice or provider')
-      const res = await http.post<{ subscription: SubRow }>('/subscriptions', { customer_id: o.customer, plan_id: o.plan, ...(o.collection ? { collection: o.collection } : {}) }).catch(die)
+      if (o.anchorDay !== undefined && o.startDate !== undefined) fatal('give --anchor-day or --start-date, not both')
+      const day = o.anchorDay === undefined ? undefined : Number(o.anchorDay)
+      if (day !== undefined && (!Number.isInteger(day) || day < 1 || day > 31)) fatal(`--anchor-day is 1 to 31, got '${o.anchorDay}'`)
+      if (o.startDate !== undefined && !/^\d{4}-\d{2}-\d{2}$/.test(o.startDate)) fatal(`--start-date is YYYY-MM-DD, got '${o.startDate}'`)
+      const res = await http.post<{ subscription: SubRow; warning?: string }>('/subscriptions', {
+        customer_id: o.customer, plan_id: o.plan, ...(o.collection ? { collection: o.collection } : {}),
+        ...(day !== undefined ? { billing_anchor_day: day } : {}), ...(o.startDate !== undefined ? { start_date: o.startDate } : {}),
+      }).catch(die)
+      if (res.warning) warn(res.warning)
       success(`Subscribed ${res.subscription.customer_name ?? res.subscription.customer_id} to ${res.subscription.plan_code} (${res.subscription.status})`)
       kv([['id', res.subscription.short_id], ['plan', res.subscription.plan_code], ['status', res.subscription.status], ['period ends', fmtDate(res.subscription.current_period_end)]])
       if (res.subscription.status === 'incomplete') console.log(`\n  Next: ${cli} stripe checkout --subscription ${res.subscription.short_id} --success <url> --cancel <url>`)
@@ -218,13 +269,15 @@ function subscriptionsCommand(http: ApiClient, cli: string): Command {
         ['id', s.short_id], ['customer', s.customer_name ?? s.customer_id], ['plan', s.plan_code],
         ['status', s.cancel_at_period_end ? `${s.status} — ends at period end` : s.ended_reason ? `${s.status} (${s.ended_reason})` : s.status],
         ['collected by', s.provider ? `${s.provider} ${s.provider_ref ?? ''}`.trim() : s.collection ?? 'invoice'],
-        ['period', `${fmtDate(s.current_period_start)} → ${fmtDate(s.current_period_end)}`], ['full_id', s.id],
+        ['period', `${fmtDate(s.current_period_start)} → ${fmtDate(s.current_period_end)}`],
+        ['anchor', s.billing_anchor_day ? `day ${s.billing_anchor_day} (${s.time_zone})` : '—'], ['full_id', s.id],
       ]), 'id')
     }))
-  cmd.addCommand(new Command('cancel').argument('<ref>').description('Cancel a subscription').option('--reason <reason>')
-    .action(async (ref: string, o: { reason?: string }) => {
-      const res = await http.post<{ subscription: SubRow }>(`/subscriptions/${ref}/cancel`, { reason: o.reason ?? '' }).catch(die)
-      success(`Subscription canceled: ${res.subscription.short_id}`)
+  cmd.addCommand(new Command('cancel').argument('<ref>').description('Cancel a subscription now (invoicing the current period up to today) or --at-period-end').option('--reason <reason>')
+    .option('--at-period-end', 'Keep it until the current period ends; the close invoices it and ends it')
+    .action(async (ref: string, o: { reason?: string; atPeriodEnd?: boolean }) => {
+      const res = await http.post<{ subscription: SubRow }>(`/subscriptions/${ref}/cancel`, { reason: o.reason ?? '', ...(o.atPeriodEnd ? { at_period_end: true } : {}) }).catch(die)
+      success(o.atPeriodEnd ? `Subscription ${res.subscription.short_id} ends on ${fmtDate(res.subscription.current_period_end)}` : `Subscription canceled: ${res.subscription.short_id}`)
     }))
   cmd.addCommand(new Command('invoices').argument('<ref>').description('A subscription\'s invoices, newest period first').option('--expand', 'Also read number and payment status').option(...outputOption())
     .action(async (ref: string, o: { expand?: boolean; output: string }) => {
@@ -270,8 +323,8 @@ function subscriptionsCommand(http: ApiClient, cli: string): Command {
 
 // ── usage (metering) ────────────────────────────────────────────────────────
 type UsageRow = { id: string; subscription_id: string; metric_code: string; quantity: number; period: number; transaction_id: string; created_at: number }
-type RatedLine = { metric_code: string; aggregation: string; quantity: number; unit_amount_cents: number; amount_cents: number }
-type PeriodRating = { subscription_id: string; plan_code: string; currency: string; period: number; period_start: number; period_end: number; base_amount_cents: number; lines: RatedLine[]; total_cents: number }
+type RatedLine = { metric_code: string; aggregation: string; quantity: number; unit_amount_cents: number; amount_cents: number; covered_cents?: number; overage_cents?: number }
+type PeriodRating = { subscription_id: string; plan_code: string; currency: string; period: number; period_start: number; period_end: number; base_amount_cents: number; lines: RatedLine[]; total_cents: number; covered_cents?: number; advance_fee_cents?: number; proration?: { days: number; of_days: number } | null }
 
 function usageCommand(http: ApiClient, cli: string): Command {
   const cmd = new Command('usage').description('Usage metering — record events, list, and preview rating')
@@ -314,7 +367,9 @@ function usageCommand(http: ApiClient, cli: string): Command {
       const res = await http.get<{ rating: PeriodRating }>(`/subscriptions/${o.subscription}/rating${q}`).catch(die)
       const r = res.rating
       printOutput(r as unknown as Record<string, unknown>, o.output, () => {
-        kv([['plan', r.plan_code], ['period', `${fmtDate(r.period_start)} → ${fmtDate(r.period_end)}`], ['base', fmtMoney(r.base_amount_cents, r.currency)]])
+        kv([['plan', r.plan_code], ['period', `${fmtDate(r.period_start)} → ${fmtDate(r.period_end)}`], ['base', `${fmtMoney(r.base_amount_cents, r.currency)}${r.proration ? ` (${r.proration.days}/${r.proration.of_days} days)` : ''}`],
+          ...(r.advance_fee_cents ? [['next fee, in advance', fmtMoney(r.advance_fee_cents, r.currency)] as [string, string]] : []),
+          ...(r.covered_cents ? [['included usage', `-${fmtMoney(r.covered_cents, r.currency)}`] as [string, string]] : [])])
         if (r.lines.length) {
           console.log(`  ${clr.dim}── usage ──${clr.reset}`)
           table(r.lines, [

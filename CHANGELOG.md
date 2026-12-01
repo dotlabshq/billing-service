@@ -2,6 +2,43 @@
 
 billing-service and `@baseworks/billing` are versioned together (one number, both packages).
 
+## 1.4.0 — 2026-12-01
+
+Billing anchor and start date (tallyroll B2), included usage, the fee in advance and `product_id` on invoice lines
+(greenbar items 1, 2, 4), cancel at period end and the plan code rule. Events and requests are additive; **two behaviours
+change** (see Changed).
+
+### Added
+- `POST /subscriptions` takes `billing_anchor_day` (1-31) or `start_date` (`YYYY-MM-DD`, not in the future), invoice
+  collection only. Periods run from anchor to anchor (a short month clamps, the anchor does not drift) at local midnight in
+  the organization's time zone: invoice-service numbering's `time_zone`, UTC if unset. A short first period's fee is
+  prorated by days. A past start date invoices no past period; its months, and up to 60 before it, take attached invoices.
+- Plans: `included_usage_cents`, `bill_base: 'arrears' | 'advance'`, `product_id`. Charges: `draws_on_included`
+  (default true), `product_id`. Included usage is split pro rata; only the overage is invoiced.
+- Advance: the first fee is invoiced when the subscription starts (`warning` in the answer if that fails), then each close
+  invoices the ended period's usage and the next period's fee on one invoice. The invoices list has `kind: 'fee'`.
+- `product_id` is put on every invoice line billing raises. It is not checked against a catalog.
+- `POST /subscriptions/:id/cancel` takes `at_period_end` (invoice collection).
+- Ratings answer `covered_cents`, `advance_fee_cents`, `proration`, `included_usage_cents`, and `covered_cents` /
+  `overage_cents` per line. `PeriodClosed` records `usage` per metric (total, covered, overage).
+- Client, CLI (`--anchor-day`, `--start-date`, `--included`, `--bill-base`, `--product`, `--flat-charge`,
+  `--charge-product`, `cancel --at-period-end`) and MCP tools take the new fields.
+
+### Changed
+- **An immediate cancel of an invoice-collected subscription now invoices**: the current period up to today (fee by days,
+  plus usage), after any ended period never closed. If the invoice cannot be raised nothing is canceled
+  (`502 invoice_failed`). It takes the close's lock (`409 close_in_progress`).
+- **New plan codes are checked**: `^[a-z0-9][a-z0-9_-]{1,39}$` and not shaped like a short id (`400 bad_code`). Existing
+  codes keep working.
+- An attach is refused for a period whose fee billing invoiced in advance. For an anchored subscription an attach date is
+  read in its time zone, and the months before its first period run from anchor to anchor.
+
+### Upgrade notes
+- Deploy billing-service before the MCP host takes this client: an older service **silently ignores** the new fields.
+- New read model `fees` and new columns, registered at boot; no rebuild.
+- **No rollback once a plan or subscription uses a 1.4.0 field**: an older service bills usage without the included amount,
+  bills an advance fee a second time at close, and does not end a subscription canceled at period end.
+
 ## 1.3.0 — 2026-12-01
 
 A subscription's invoices (tallyroll B1), the month-end clamp, and paged lists. Additive.

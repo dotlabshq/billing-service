@@ -7,7 +7,7 @@ import type {
   CreateMetricInput, UpdateMetricInput,
   CreatePlanInput, UpdatePlanInput,
   CreateSubscriptionInput, RecordUsageInput, ProviderSubscriptionState,
-  PageOptions, SubscriptionInvoice, ListSubscriptionInvoicesOptions, AttachInvoiceInput,
+  PageOptions, SubscriptionInvoice, ListSubscriptionInvoicesOptions, AttachInvoiceInput, CancelSubscriptionOptions, CreatedSubscription,
 } from './types.js'
 
 export type {
@@ -24,6 +24,7 @@ export type {
   CreateMetricInput, UpdateMetricInput, CreatePlanInput, UpdatePlanInput,
   CreateSubscriptionInput, RecordUsageInput, ProviderSubscriptionState,
   AttachmentRow, PageOptions, SubscriptionInvoice, ListSubscriptionInvoicesOptions, AttachInvoiceInput,
+  BillBase, CoveredUsage, FeeRow, CancelSubscriptionOptions, CreatedSubscription,
 } from './types.js'
 
 export interface BillingClientOptions {
@@ -206,11 +207,20 @@ export class BillingClient {
   async getSubscription(ref: string): Promise<Subscription> {
     return oldNamesOnSubscription((await this.api<{ subscription: Subscription }>('GET', `/subscriptions/${ref}`)).subscription)
   }
-  async createSubscription(input: CreateSubscriptionInput): Promise<Subscription> {
-    return oldNamesOnSubscription((await this.api<{ subscription: Subscription }>('POST', '/subscriptions', newNamesOnSubscription(input))).subscription)
+  /** `warning` is set when the plan bills its fee in advance and the first invoice could not be raised. */
+  async createSubscription(input: CreateSubscriptionInput): Promise<CreatedSubscription> {
+    const r = await this.api<{ subscription: Subscription; warning?: string }>('POST', '/subscriptions', newNamesOnSubscription(input))
+    const subscription: CreatedSubscription = oldNamesOnSubscription(r.subscription)
+    if (r.warning) subscription.warning = r.warning
+    return subscription
   }
-  async cancelSubscription(ref: string, reason?: string): Promise<Subscription> {
-    return oldNamesOnSubscription((await this.api<{ subscription: Subscription }>('POST', `/subscriptions/${ref}/cancel`, { reason: reason ?? '' })).subscription)
+  /**
+   * End a subscription. An immediate cancel of an invoice-collected one invoices the current period up to now first
+   * (`invoice_failed`: nothing was canceled); `at_period_end` keeps it active until the period ends.
+   */
+  async cancelSubscription(ref: string, reason?: string, opts: CancelSubscriptionOptions = {}): Promise<Subscription> {
+    const body = { reason: reason ?? '', ...(opts.at_period_end ? { at_period_end: true } : {}) }
+    return oldNamesOnSubscription((await this.api<{ subscription: Subscription }>('POST', `/subscriptions/${ref}/cancel`, body)).subscription)
   }
   /**
    * Set what is different for one customer: `limits_override` wins over the plan's limits per key (`null` for a key is

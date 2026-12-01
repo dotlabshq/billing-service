@@ -4,7 +4,7 @@
  * when one of the behaviours is decided differently, the matching test is the one to rewrite.
  *
  *   A. back-dated period closes: one period per subscription per run; usage lands in the period the subscription is in;
- *   B. product references: a subscription's invoice lines carry none;
+ *   B. product references: none unless the plan or a charge names one (`product_id`, 1.3.0; see periods.test.ts);
  *   C. VAT: the plan's price goes to invoice-service as is, with no tax field, no rate, no inclusive/exclusive flag.
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
@@ -125,8 +125,8 @@ describe('A. back-dated period closes', () => {
   })
 })
 
-describe('B. catalog product references on subscription invoice lines', () => {
-  it('there are none: the lines carry a description, a quantity and a unit price, and a plan or a charge has no product field', async () => {
+describe('B. catalog product references on subscription invoice lines (1.3.0)', () => {
+  it('a plan and a charge that name no product send lines without one', async () => {
     const s = await backDated(40)
     await app.post('/api/usage', { subscription_id: s.id, metric_code: 'calls', quantity: 10, transaction_id: 't' })
     await app.post('/api/close', { subscription_id: s.id })
@@ -135,12 +135,8 @@ describe('B. catalog product references on subscription invoice lines', () => {
     for (const l of lines) expect(Object.keys(l).sort()).toEqual(['description', 'quantity', 'unit_price_cents'])
     expect(lines.map((l) => l['description'])).toEqual(['std base fee', 'calls (10 sum)'])
     const plan = (await json(await app.get('/api/plans/std'))).plan
-    expect(Object.keys(plan).some((k) => /product/.test(k))).toBe(false)
-    expect(plan.charges.every((c: Record<string, unknown>) => !Object.keys(c).some((k) => /product/.test(k)))).toBe(true)
-    // a body that names one is not read: it is ignored, not stored
-    const made = await app.post('/api/plans', { code: 'with_product', name: 'W', currency: 'EUR', product_id: 'prod_1', charges: [] })
-    expect(made.status).toBe(201)
-    expect((await json(made)).plan.product_id).toBeUndefined()
+    expect(plan.product_id).toBeNull()
+    expect(plan.charges.map((c: Record<string, unknown>) => c['product_id'])).toEqual([null])
   })
 })
 

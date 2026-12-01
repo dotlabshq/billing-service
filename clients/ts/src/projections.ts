@@ -1,5 +1,5 @@
 import { defineProjection, type PolicyDef } from '@baseworks/foldbase'
-import { MetricEvents, PlanEvents, SubscriptionEvents, UsageEvents, CloseEvents, AttachmentEvents } from './events.js'
+import { MetricEvents, PlanEvents, SubscriptionEvents, UsageEvents, CloseEvents, FeeEvents, AttachmentEvents } from './events.js'
 
 /**
  * Read models registered on boot (idempotent). Projection names have NO `read_`
@@ -32,13 +32,21 @@ export const readPlans = defineProjection('plans', PlanEvents, (on) => ({
     interval: e.interval,
     base_amount_cents: e.base_amount_cents,
     charges: e.charges,
+    // `!` on an optional field: the mapper records a path, and a path an event does not carry writes NULL.
+    included_usage_cents: e.included_usage_cents!,
+    bill_base: e.bill_base!,
+    product_id: e.product_id!,
     short_id: e.short_id,
     created_at: e.at,
   })),
+  // The event carries the plan's whole state: a 1.4.0 field it leaves out is the default again (NULL).
   PlanUpdated: on.PlanUpdated.upsert((e) => ({
     name: e.name,
     base_amount_cents: e.base_amount_cents,
     charges: e.charges,
+    included_usage_cents: e.included_usage_cents!,
+    bill_base: e.bill_base!,
+    product_id: e.product_id!,
   })),
   // NULL on plans written before limits existed: no limits.
   PlanLimitsSet: on.PlanLimitsSet.upsert((e) => ({ limits: e.limits })),
@@ -59,6 +67,8 @@ export const readSubscriptions = defineProjection('subscriptions', SubscriptionE
     current_period_start: e.current_period_start,
     current_period_end: e.current_period_end,
     started_at: e.started_at,
+    billing_anchor_day: e.billing_anchor_day!,
+    time_zone: e.time_zone!,
     short_id: e.short_id,
     created_at: e.at,
   })),
@@ -81,6 +91,7 @@ export const readSubscriptions = defineProjection('subscriptions', SubscriptionE
   SubscriptionLimitsSet: on.SubscriptionLimitsSet.upsert((e) => ({ limits_override: e.limits_override })),
   SubscriptionCancelAtPeriodEndSet: on.SubscriptionCancelAtPeriodEndSet.upsert((e) => ({
     cancel_at_period_end: e.cancel_at_period_end,
+    cancel_reason: e.reason!,
   })),
 }))
 
@@ -108,6 +119,22 @@ export const readCloses = defineProjection('closes', CloseEvents, (on) => ({
     currency: e.currency,
     // `!` on an optional field: the mapper records a path, and a path an event does not carry writes NULL.
     period_end: e.period_end!,
+    usage: e.usage!,
+    advance_period: e.advance_period!,
+    advance_fee_cents: e.advance_fee_cents!,
+    created_at: e.at,
+  })),
+}))
+
+// First advance fees. Row keyed by the fee stream id: one per subscription-period.
+export const readFees = defineProjection('fees', FeeEvents, (on) => ({
+  FeeInvoiced: on.FeeInvoiced.upsert((e) => ({
+    subscription_id: e.subscription_id,
+    period: e.period,
+    period_end: e.period_end,
+    invoice_id: e.invoice_id,
+    total_cents: e.total_cents,
+    currency: e.currency,
     created_at: e.at,
   })),
 }))
@@ -125,7 +152,7 @@ export const readAttachments = defineProjection('attachments', AttachmentEvents,
   })),
 }))
 
-export const PROJECTIONS = [readMetrics, readPlans, readSubscriptions, readUsage, readCloses, readAttachments] as const
+export const PROJECTIONS = [readMetrics, readPlans, readSubscriptions, readUsage, readCloses, readFees, readAttachments] as const
 
 export const POLICIES: PolicyDef[] = [
   { name: 'metrics', role: 'admin' },
@@ -133,5 +160,6 @@ export const POLICIES: PolicyDef[] = [
   { name: 'subscriptions', role: 'admin' },
   { name: 'usage', role: 'admin' },
   { name: 'closes', role: 'admin' },
+  { name: 'fees', role: 'admin' },
   { name: 'attachments', role: 'admin' },
 ]

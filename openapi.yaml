@@ -204,7 +204,7 @@ paths:
               type: object
               required: [code, name, currency]
               properties:
-                code: { type: string }
+                code: { type: string, pattern: "^[a-z0-9][a-z0-9_-]{1,39}$", description: "Also not shaped like a short id (`bad_code`)" }
                 name: { type: string }
                 currency: { type: string, minLength: 3, maxLength: 3 }
                 interval: { type: string, enum: [monthly] }
@@ -213,6 +213,9 @@ paths:
                   type: array
                   items: { $ref: "#/components/schemas/Charge" }
                 limits: { $ref: "#/components/schemas/Limits" }
+                included_usage_cents: { type: integer, minimum: 0, default: 0 }
+                bill_base: { type: string, enum: [arrears, advance], default: arrears }
+                product_id: { type: string, maxLength: 200 }
       responses:
         "403": { description: "Missing billing.configure / billing.close (a read-only credential, a member), or a service token — the price list and the close are an organization's decision" }
         "201": { description: Created }
@@ -238,7 +241,8 @@ paths:
         it retroactively. `limits` REPLACES the plan's limits (`{}` clears them) and,
         unlike the rest of the plan, applies to its subscriptions at once: a
         subscription's `limits` are read from the plan as it is now. Body: any of
-        `name`, `base_amount_cents`, `charges`, `limits`; a bad `limits` is
+        `name`, `base_amount_cents`, `charges`, `limits`, `included_usage_cents`,
+        `bill_base`, `product_id` (null clears it); a bad `limits` is
         `400 bad_limits` and nothing is stored.
       responses:
         "403": { description: "Missing billing.configure / billing.close (a read-only credential, a member), or a service token — the price list and the close are an organization's decision" }
@@ -303,10 +307,21 @@ paths:
                     `invoice` — active at once, billed at period close. `provider` —
                     a paid plan starts `incomplete` until the provider reports the
                     first payment. A free plan is `active` either way.
+                billing_anchor_day:
+                  type: integer
+                  minimum: 1
+                  maximum: 31
+                  description: "Periods start on this day (a shorter month clamps). A first period that is not full is prorated by days. Not with start_date; invoice collection only."
+                start_date:
+                  type: string
+                  format: date
+                  description: "Not in the future, in the organization's time zone (invoice-service numbering). Its day is the anchor; no past period is invoiced."
       responses:
         "403": { description: "Missing billing.subscribe / billing.meter (a viewer, a read-only credential) — a service token may" }
-        "201": { description: Subscribed }
+        "201": { description: "Subscribed. `warning` is there when a first advance fee could not be invoiced (the first close bills it)." }
+        "400": { description: "Malformed body, both anchor fields, bad_start_date, start_date_in_future, anchor_not_applicable" }
         "404": { description: customer_not_found, or no such plan }
+        "502": { description: "invoice_unavailable: the organization's time zone could not be read (anchored creates only)" }
         "409":
           description: |
             already_subscribed — the customer has a live subscription (incomplete,
@@ -367,7 +382,18 @@ paths:
     post:
       tags: [subscriptions]
       summary: Cancel
-      description: A canceled subscription is skipped by a period close.
+      description: |
+        An invoice-collected subscription is first invoiced for its current period up to today (the fee by days, plus
+        usage), after any ended period never closed. With `at_period_end` it stays active and the close that ends the
+        period invoices it and cancels. A canceled subscription is skipped by a period close.
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason: { type: string }
+                at_period_end: { type: boolean }
       responses:
         "403": { description: "Missing billing.subscribe / billing.meter (a viewer, a read-only credential) — a service token may" }
         "200": { description: Canceled }
@@ -378,6 +404,8 @@ paths:
             and has linked it: end it through the provider, which reports back. An
             `incomplete` attempt the provider never linked may be ended here (an
             abandoned or expired checkout — pass `reason: checkout_expired`).
+            Also not_invoice_collected (at_period_end on a provider-collected one) and close_in_progress.
+        "502": { description: "invoice_failed: the period could not be invoiced, so nothing was canceled" }
 
   /subscriptions/{ref}/plan:
     parameters:
@@ -411,7 +439,7 @@ paths:
       tags: [subscriptions]
       summary: A subscription's invoices, newest period first
       description: |
-        Those its period closes raised (`close`) and those issued elsewhere and attached (`attached`). `billing.read`.
+        Those its period closes and cancels raised (`close`), the first advance fee (`fee`) and those issued elsewhere and attached (`attached`). `billing.read`.
         With `limit` or `offset` the answer also has `next_offset` (null on the last page); the same goes for `/metrics`,
         `/plans`, `/subscriptions` and `/usage` (`limit` 1-500).
       parameters:
@@ -642,6 +670,8 @@ components:
         metric_code: { type: string }
         unit_amount_cents: { type: integer, minimum: 0 }
         unit_price: { $ref: "#/components/schemas/UnitPrice" }
+        draws_on_included: { type: boolean, default: true, description: "Whether the plan's included usage pays for it" }
+        product_id: { type: [string, "null"], description: "Put on its invoice lines; leave out on input for none" }
 
     Plan:
       type: object
@@ -657,6 +687,9 @@ components:
           type: array
           items: { $ref: "#/components/schemas/Charge" }
         limits: { $ref: "#/components/schemas/Limits" }
+        included_usage_cents: { type: integer }
+        bill_base: { type: string, enum: [arrears, advance] }
+        product_id: { type: [string, "null"] }
         archived: { type: boolean, description: "Archived: hidden from lists, refused for new subscriptions; still readable and rated on the subscriptions it has" }
         created_at: { type: integer }
 
@@ -708,6 +741,8 @@ components:
         limits_override:
           allOf: [{ $ref: "#/components/schemas/Limits" }]
           description: What was set for this customer alone; `{}` when nothing was.
+        billing_anchor_day: { type: [integer, "null"] }
+        time_zone: { type: [string, "null"], description: "The anchor's time zone; null when not anchored" }
         current_period_start: { type: integer }
         current_period_end: { type: integer }
         created_at: { type: integer }
@@ -759,7 +794,18 @@ components:
               unit_price: { $ref: "#/components/schemas/UnitPrice" }
               unit_price_text: { type: string, description: "The exact price in the currency's major unit: `1.00 USD per 21900 ru_minutes`" }
               amount_cents: { type: integer, description: "The line total: quantity × unit price computed exactly (decimals, no floats), rounded half up to whole cents, once" }
-        total_cents: { type: integer, description: "base_amount_cents plus the rounded lines" }
+              draws_on_included: { type: boolean }
+              product_id: { type: [string, "null"] }
+              covered_cents: { type: integer }
+              overage_cents: { type: integer }
+        included_usage_cents: { type: integer }
+        covered_cents: { type: integer }
+        advance_fee_cents: { type: integer, description: "The next period's fee, on a plan billed in advance" }
+        proration:
+          type: [object, "null"]
+          properties: { days: { type: integer }, of_days: { type: integer } }
+        invoice_attached: { type: boolean }
+        total_cents: { type: integer, description: "What the close would invoice: base_amount_cents + the lines' overage_cents + advance_fee_cents" }
 
     CloseResult:
       type: object

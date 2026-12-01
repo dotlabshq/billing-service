@@ -57,18 +57,18 @@ describe('archiving a metric', () => {
   })
 
   it('a plan changed to stop charging for it frees it', async () => {
-    await metric('cpu'); await plan('p', [{ metric_code: 'cpu', unit_amount_cents: 2 }])
+    await metric('cpu'); await plan('pp', [{ metric_code: 'cpu', unit_amount_cents: 2 }])
     expect((await app.del('/api/metrics/cpu')).status).toBe(409)
-    await app.patch('/api/plans/p', { charges: [] })
+    await app.patch('/api/plans/pp', { charges: [] })
     expect((await app.del('/api/metrics/cpu')).status).toBe(204)
   })
 
   it('is refused on a new plan, and its code stays taken; archiving twice is 409; it cannot be edited', async () => {
     await metric('cpu'); await app.del('/api/metrics/cpu')
     const before = await events()
-    const onPlan = await app.post('/api/plans', { code: 'x', name: 'x', currency: 'EUR', charges: [{ metric_code: 'cpu', unit_amount_cents: 1 }] })
+    const onPlan = await app.post('/api/plans', { code: 'xx', name: 'xx', currency: 'EUR', charges: [{ metric_code: 'cpu', unit_amount_cents: 1 }] })
     expect(onPlan.status).toBe(409); expect((await json(onPlan)).error).toBe('metric_archived')
-    await plan('y'); expect((await app.patch('/api/plans/y', { charges: [{ metric_code: 'cpu', unit_amount_cents: 1 }] })).status).toBe(409)
+    await plan('yy'); expect((await app.patch('/api/plans/yy', { charges: [{ metric_code: 'cpu', unit_amount_cents: 1 }] })).status).toBe(409)
     const again = await metric('cpu'); expect(again.status).toBe(409); expect((await json(again)).error).toBe('code_taken')
     const twice = await app.del('/api/metrics/cpu'); expect(twice.status).toBe(409); expect((await json(twice)).error).toBe('already_archived')
     expect((await app.patch('/api/metrics/cpu', { name: 'x' })).status).toBe(409)
@@ -99,10 +99,10 @@ describe('archiving a plan', () => {
   })
 
   it('an archived plan cannot be edited, nor archived twice; its code stays taken', async () => {
-    await plan('p'); await app.del('/api/plans/p')
-    expect((await app.patch('/api/plans/p', { name: 'x' })).status).toBe(409)
-    expect((await json(await app.del('/api/plans/p'))).error).toBe('already_archived')
-    expect((await json(await app.post('/api/plans', { code: 'p', name: 'p', currency: 'EUR' }))).error).toBe('code_taken')
+    await plan('pp'); await app.del('/api/plans/pp')
+    expect((await app.patch('/api/plans/pp', { name: 'x' })).status).toBe(409)
+    expect((await json(await app.del('/api/plans/pp'))).error).toBe('already_archived')
+    expect((await json(await app.post('/api/plans', { code: 'pp', name: 'pp', currency: 'EUR' }))).error).toBe('code_taken')
   })
 
   it('subscriptions on it are still rated, closed and invoiced, and still answer the plan\'s limits and charges', async () => {
@@ -140,7 +140,7 @@ describe('events and old data', () => {
   })
 
   it('the archive writes carry the writer\'s envelope', async () => {
-    await metric('cpu'); await plan('p'); await app.del('/api/plans/p'); await app.del('/api/metrics/cpu')
+    await metric('cpu'); await plan('pp'); await app.del('/api/plans/pp'); await app.del('/api/metrics/cpu')
     const all = (await raw().readAll({ limit: 100 })) as unknown as Array<{ type: string; actor?: string; metadata?: { audit?: Record<string, unknown> } }>
     for (const t of ['PlanArchived', 'MetricArchived']) {
       const e = all.find((x) => x.type === t)!

@@ -29,22 +29,24 @@ const events = async () => (await raw().readAll({ limit: 100_000 })).length
 /** A metric, a plan with the given charges (USD, base 0 unless said) and a subscription to it. */
 async function setup(charges: unknown[], o: { base?: number; agg?: string; metrics?: string[] } = {}) {
   for (const m of o.metrics ?? ['ru_minutes']) await app.post('/api/metrics', { code: m, name: m, aggregation: o.agg ?? 'sum' })
-  const made = await app.post('/api/plans', { code: 'p', name: 'P', currency: 'USD', base_amount_cents: o.base ?? 0, charges })
+  const made = await app.post('/api/plans', { code: 'pp', name: 'P', currency: 'USD', base_amount_cents: o.base ?? 0, charges })
   expect(made.status).toBe(201)
-  const sub = (await json(await app.post('/api/subscriptions', { customer_id: 'cus_1', plan_id: 'p' }))).subscription
+  const sub = (await json(await app.post('/api/subscriptions', { customer_id: 'cus_1', plan_id: 'pp' }))).subscription
   return { plan: (await json(made)).plan, sub }
 }
 const use = async (sub: { id: string }, metric: string, quantity: number, n: string) =>
   expect((await app.post('/api/usage', { subscription_id: sub.id, metric_code: metric, quantity, transaction_id: n })).status).toBe(201)
 const rate = async (sub: { id: string }) => (await json(await app.get(`/api/subscriptions/${sub.id}/rating`))).rating
 
+/** What a charge answers when it says nothing about included usage or a product. */
+const PLAIN = { draws_on_included: true, product_id: null }
 const RU = { metric_code: 'ru_minutes', unit_price: { amount_cents: 100, per_units: 21_900 } }
 
 describe('1.00 USD per 21 900 RU-minutes', () => {
   it('the plan answers the exact price, the display figure, and keeps the charge as given', async () => {
     const { plan } = await setup([RU])
-    expect(plan.charges).toEqual([{ metric_code: 'ru_minutes', unit_amount_cents: 0, unit_price: { amount_cents: 100, per_units: 21_900 } }])
-    expect((await json(await app.get('/api/plans/p'))).plan.charges).toEqual(plan.charges)
+    expect(plan.charges).toEqual([{ metric_code: 'ru_minutes', unit_amount_cents: 0, unit_price: { amount_cents: 100, per_units: 21_900 }, ...PLAIN }])
+    expect((await json(await app.get('/api/plans/pp'))).plan.charges).toEqual(plan.charges)
     const stored = (await raw().readStream(plan.id)) as unknown as Array<{ payload: Record<string, any> }>
     expect(JSON.parse(stored[0]!.payload['charges'])).toEqual([{ metric_code: 'ru_minutes', unit_price: { amount_cents: 100, per_units: 21_900 }, unit_amount_cents: 0 }])
   })
@@ -54,6 +56,7 @@ describe('1.00 USD per 21 900 RU-minutes', () => {
     await use(sub, 'ru_minutes', 600_000, 'a'); await use(sub, 'ru_minutes', 57_000, 'b')
     const r = await rate(sub)
     expect(r.lines).toEqual([{
+      ...PLAIN, covered_cents: 0, overage_cents: 3000,
       metric_code: 'ru_minutes', aggregation: 'sum', quantity: 657_000, unit_amount_cents: 0,
       unit_price: { amount_cents: 100, per_units: 21_900 }, unit_price_text: '1.00 USD per 21900 ru_minutes', amount_cents: 3000,
     }])
@@ -70,7 +73,7 @@ describe('1.00 USD per 21 900 RU-minutes', () => {
       customer_id: 'cus_1', currency: 'USD',
       metadata: { billing_subscription_id: sub.id, billing_period_start: sub.current_period_start },
       lines: [
-        { description: 'p base fee', quantity: 1, unit_price_cents: 500 },
+        { description: 'pp base fee', quantity: 1, unit_price_cents: 500 },
         { description: 'ru_minutes (657000 sum) @ 1.00 USD per 21900 ru_minutes', quantity: 1, unit_price_cents: 3000 },
       ],
     })
@@ -82,7 +85,7 @@ describe('1.00 USD per 21 900 RU-minutes', () => {
     const r = await rate(sub)
     expect(r.lines[0]).toMatchObject({ quantity: 1, amount_cents: 0 }); expect(r.total_cents).toBe(100)
     await app.post('/api/close', { subscription_id: sub.id, as_of: sub.current_period_end + 1 })
-    expect(invoicesRaised[0]!.lines).toEqual([{ description: 'p base fee', quantity: 1, unit_price_cents: 100 }])
+    expect(invoicesRaised[0]!.lines).toEqual([{ description: 'pp base fee', quantity: 1, unit_price_cents: 100 }])
   })
 
   it('very large quantities stay exact', async () => {
@@ -148,39 +151,39 @@ describe('rounding: half up, once, on the line total', () => {
 describe('plans priced in whole cents are exactly what they were', () => {
   it('answers unit_amount_cents and its exact price as per 1; the stored charge is the old shape', async () => {
     const { plan, sub } = await setup([{ metric_code: 'ru_minutes', unit_amount_cents: 2 }])
-    expect(plan.charges).toEqual([{ metric_code: 'ru_minutes', unit_amount_cents: 2, unit_price: { amount_cents: 2, per_units: 1 } }])
+    expect(plan.charges).toEqual([{ metric_code: 'ru_minutes', unit_amount_cents: 2, unit_price: { amount_cents: 2, per_units: 1 }, ...PLAIN }])
     expect(JSON.parse(((await raw().readStream(plan.id)) as unknown as Array<{ payload: Record<string, any> }>)[0]!.payload['charges'])).toEqual([{ metric_code: 'ru_minutes', unit_amount_cents: 2 }])
     await use(sub, 'ru_minutes', 100, 'a')
-    expect((await rate(sub)).lines[0]).toEqual({ metric_code: 'ru_minutes', aggregation: 'sum', quantity: 100, unit_amount_cents: 2, unit_price: { amount_cents: 2, per_units: 1 }, unit_price_text: '0.02 USD per ru_minutes', amount_cents: 200 })
+    expect((await rate(sub)).lines[0]).toEqual({ metric_code: 'ru_minutes', aggregation: 'sum', quantity: 100, unit_amount_cents: 2, unit_price: { amount_cents: 2, per_units: 1 }, unit_price_text: '0.02 USD per ru_minutes', amount_cents: 200, ...PLAIN, covered_cents: 0, overage_cents: 200 })
   })
 
   it('the close sends the line as it always did (quantity and unit price)', async () => {
     const { sub } = await setup([{ metric_code: 'ru_minutes', unit_amount_cents: 2 }], { base: 5000 })
     await use(sub, 'ru_minutes', 100, 'a')
     await app.post('/api/close', { subscription_id: sub.id, as_of: sub.current_period_end + 1 })
-    expect(invoicesRaised[0]!.lines).toEqual([{ description: 'p base fee', quantity: 1, unit_price_cents: 5000 }, { description: 'ru_minutes (100 sum)', quantity: 100, unit_price_cents: 2 }])
+    expect(invoicesRaised[0]!.lines).toEqual([{ description: 'pp base fee', quantity: 1, unit_price_cents: 5000 }, { description: 'ru_minutes (100 sum)', quantity: 100, unit_price_cents: 2 }])
   })
 
   it('a unit_price per 1 unit is stored as the simple form, and an update that does not name the charges leaves them as they are', async () => {
     const { plan } = await setup([{ metric_code: 'ru_minutes', unit_price: { amount_cents: 7, per_units: 1 } }])
     const stored = async () => ((await raw().readStream(plan.id)) as unknown as Array<{ type: string; payload: Record<string, any> }>).filter((e) => e.type !== 'PlanLimitsSet').at(-1)!.payload['charges']
     expect(JSON.parse(await stored())).toEqual([{ metric_code: 'ru_minutes', unit_amount_cents: 7 }])
-    await app.patch('/api/plans/p', { name: 'Renamed' })
+    await app.patch('/api/plans/pp', { name: 'Renamed' })
     expect(JSON.parse(await stored())).toEqual([{ metric_code: 'ru_minutes', unit_amount_cents: 7 }])
   })
 
   it('a plan written by an older release (camelCase charges, no unit_price) folds and reads the same', async () => {
     await app.post('/api/metrics', { code: 'api_calls', name: 'a', aggregation: 'sum' })
     await raw().append('p-old', 0, [{ type: 'PlanCreated', streamId: 'p-old', actor: 'test', payload: { code: 'old', name: 'Old', currency: 'EUR', interval: 'monthly', baseAmountCents: 100, charges: JSON.stringify([{ metricCode: 'api_calls', unitAmountCents: 3 }]), shortId: 'shp1', at: 1 } }], { streamType: 'plan' })
-    expect((await json(await app.get('/api/plans/old'))).plan.charges).toEqual([{ metric_code: 'api_calls', unit_amount_cents: 3, unit_price: { amount_cents: 3, per_units: 1 } }])
+    expect((await json(await app.get('/api/plans/old'))).plan.charges).toEqual([{ metric_code: 'api_calls', unit_amount_cents: 3, unit_price: { amount_cents: 3, per_units: 1 }, ...PLAIN }])
     // …and it can be edited without losing its charge
     await app.patch('/api/plans/old', { name: 'Older' })
-    expect((await json(await app.get('/api/plans/old'))).plan.charges).toEqual([{ metric_code: 'api_calls', unit_amount_cents: 3, unit_price: { amount_cents: 3, per_units: 1 } }])
+    expect((await json(await app.get('/api/plans/old'))).plan.charges).toEqual([{ metric_code: 'api_calls', unit_amount_cents: 3, unit_price: { amount_cents: 3, per_units: 1 }, ...PLAIN }])
   })
 
   it('the camelCase body an older caller sends still works', async () => {
     await app.post('/api/metrics', { code: 'api_calls', name: 'a', aggregation: 'sum' })
-    const made = await app.post('/api/plans', { code: 'c', name: 'C', currency: 'EUR', baseAmountCents: 0, charges: [{ metricCode: 'api_calls', unitAmountCents: 4 }] })
+    const made = await app.post('/api/plans', { code: 'cc', name: 'C', currency: 'EUR', baseAmountCents: 0, charges: [{ metricCode: 'api_calls', unitAmountCents: 4 }] })
     expect((await json(made)).plan.charges[0]).toMatchObject({ metric_code: 'api_calls', unit_amount_cents: 4 })
   })
 })
@@ -200,7 +203,7 @@ describe('what is refused is refused, and nothing is stored', () => {
   ])('%s', async (_n, charge) => {
     await app.post('/api/metrics', { code: 'u', name: 'u', aggregation: 'sum' })
     const before = await events()
-    expect((await app.post('/api/plans', { code: 'x', name: 'x', currency: 'EUR', charges: [charge] })).status).toBe(400)
+    expect((await app.post('/api/plans', { code: 'xx', name: 'xx', currency: 'EUR', charges: [charge] })).status).toBe(400)
     await app.post('/api/plans', { code: 'ok', name: 'ok', currency: 'EUR' })
     const mid = await events()
     expect((await app.patch('/api/plans/ok', { charges: [charge] })).status).toBe(400)

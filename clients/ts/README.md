@@ -66,6 +66,26 @@ Errors throw `BillingError` (`.status`, `.code`): `409 code_taken`,
 `409 already_canceled`, `409 subscription_canceled` (usage on a canceled sub),
 `403 forbidden` with `permission` (the action org-service says the caller lacks: `billing.read`, `.subscribe`, `.meter`, `.configure`, `.close`).
 
+## Anchors, included usage, advance fees and cancel (1.4.0)
+
+```ts
+await billing.createPlan({
+  code: 'hobby', name: 'Hobby', currency: 'EUR', base_amount_cents: 500,
+  included_usage_cents: 500, bill_base: 'advance', product_id: 'prod_hobby',
+  charges: [{ metric_code: 'compute', unit_amount_cents: 1 }, { metric_code: 'ipv4', unit_amount_cents: 300, draws_on_included: false }],
+})
+const s = await billing.createSubscription({ customer_id: 'acct-42', plan_id: 'hobby', billing_anchor_day: 1 })  // or start_date: '2026-10-15'
+s.warning                                                        // set when the first advance fee was not invoiced
+await billing.cancelSubscription(s.id, 'moving', { at_period_end: true })
+```
+
+An immediate `cancelSubscription` invoices the current period up to today (`invoice_failed`: nothing was canceled). New plan
+codes match `^[a-z0-9][a-z0-9_-]{1,39}$` and are not shaped like a short id (`bad_code`).
+
+CLI: `billing plans create … --included 5.00 --bill-base advance --product <id> --flat-charge ipv4:3.00 --charge-product
+compute=<id>`, `billing subscriptions create … --anchor-day 1 | --start-date 2026-10-15`, `billing subscriptions cancel <ref>
+--at-period-end`.
+
 ## A subscription's invoices and paging (1.3.0)
 
 ```ts

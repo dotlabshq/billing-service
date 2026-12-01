@@ -30,10 +30,15 @@ const Charge = z.object({
     amount_cents: z.number().int().min(0).describe('Cents for per_units units: 100 is 1.00.'),
     per_units: z.number().int().min(1).describe('How many units that amount buys: 21900.'),
   }).optional().describe('An EXACT price per N units, for a price that is not a whole cent per unit: { amount_cents: 100, per_units: 21900 } is 1.00 per 21 900 units; 0.0952 per unit is { amount_cents: 952, per_units: 10000 }. Nothing is rounded until the line total. Give this OR unit_amount_cents.'),
+  draws_on_included: z.boolean().optional().describe('Whether the plan\'s included_usage_cents pays for this charge. Default true; send false for a flat charge billed on top, such as an IP address.'),
+  product_id: z.string().min(1).max(200).optional().describe('A catalog product id, put on this charge\'s invoice lines. Not checked against the catalog.'),
 }).refine((c) => (c.unit_amount_cents === undefined) !== (c.unit_price === undefined), { message: 'Give unit_amount_cents or unit_price, not both and not neither' })
 const Limits = z.record(z.string().regex(/^[a-z][a-z0-9_]{0,31}$/), z.number().int().min(0).nullable())
   .refine((l) => Object.keys(l).length <= 32, { message: 'At most 32 limits' })
   .describe('Limits as data: { key: number } with free-form keys (lowercase letters, digits, underscore; start with a letter; at most 32 keys). A value is a non-negative integer, or null for unlimited. A key that is absent says nothing: the product decides. billing stores these and enforces nothing.')
+const included_usage_cents = z.number().int().min(0).optional().describe('Usage up to this amount (integer cents) a period is included in the fee: only what is above it is invoiced. It is shared pro rata by the charges with draws_on_included. Default 0.')
+const bill_base = z.enum(['arrears', 'advance']).optional().describe('When the base fee is invoiced: arrears (default, at the period close) or advance (the first fee when the subscription starts, then each next period\'s fee on the close invoice, with the ended period\'s usage).')
+const PLAN_PRODUCT = 'A catalog product id for the base fee\'s invoice line. Not checked against the catalog.'
 const Aggregation = z.enum(['count', 'sum', 'max']).describe('How readings of the metric combine over a period: count (the number of readings, quantity ignored), sum (their total) or max (the peak).')
 
 const PAGED = 'Paged: at most `limit` (default 100, max 500); when `next` is not null there is more: call again with the same filters and `cursor: next`.'
@@ -137,7 +142,7 @@ export function billingTools(): McpTool<BillingMcpClients>[] {
       name: 'billing_list_subscription_invoices',
       title: 'List a subscription\'s invoices',
       description:
-        'Lists the invoices of one subscription, the newest period first: `period_start`, `period_end` (epoch milliseconds), `invoice_id`, `total_cents`, `currency` and `kind` (`close`: raised by a period close; `attached`: issued elsewhere and attached). ' +
+        'Lists the invoices of one subscription, the newest period first: `period_start`, `period_end` (epoch milliseconds), `invoice_id`, `total_cents`, `currency` and `kind` (`close`: raised by a period close or a cancel; `fee`: the first fee of a plan billed in advance; `attached`: issued elsewhere and attached). ' +
         `With \`expand: true\` each also has the invoice's \`number\`, \`number_text\` and \`payment_status\` from the invoicing service; a row it could not be asked about says \`invoice_unavailable\`. Money is integer cents. Returns \`{ invoices, next }\`. ${PAGED} Read only.`,
       input: z.object(withPaging(z, {
         ref: REF,
@@ -155,7 +160,7 @@ export function billingTools(): McpTool<BillingMcpClients>[] {
       name: 'billing_rate_subscription',
       title: 'Preview what a period would bill',
       description:
-        'Rates a subscription\'s period without invoicing anything: the plan\'s base fee plus, for each charge, the metric\'s aggregated usage times its unit price. Returns the `lines` and `total_cents`. A period with an attached invoice says `invoice_attached` and totals 0. ' +
+        'Rates a subscription\'s period without invoicing anything: what its close would bill. For each charge, the metric\'s aggregated usage times its unit price, split into what the plan\'s included usage covers (`covered_cents`) and what is invoiced (`overage_cents`); `base_amount_cents` is this period\'s fee (prorated by days for a short period, see `proration`; 0 if already invoiced in advance) and `advance_fee_cents` the next period\'s fee on a plan billed in advance. `total_cents` is the sum of those three. A period with an attached invoice says `invoice_attached` and bills neither its fee nor its usage. ' +
         'Defaults to the current period; give `period` (a period start, epoch milliseconds) for another. Use it to answer "what will this customer be billed" before a close. Read only.',
       input: z.object({ ref: REF, period: z.number().int().optional().describe('A period start in epoch milliseconds; default the current period.') }),
       access: 'read',
@@ -171,17 +176,23 @@ export function billingTools(): McpTool<BillingMcpClients>[] {
       description:
         'Puts a customer on a plan and returns the subscription. WRITES. A customer has at most one live subscription: a second is refused with `already_subscribed` (change its plan instead). ' +
         'The customer must exist (an unknown one is `customer_not_found`) and so must the plan (`plan_not_found`). By default the money is collected by an invoice at period close and the subscription is active at once; ' +
-        'with `collection: "provider"` a payment provider collects, and a paid plan waits (`incomplete`) until the provider reports the first payment.',
+        'with `collection: "provider"` a payment provider collects, and a paid plan waits (`incomplete`) until the provider reports the first payment. ' +
+        'Periods are calendar months from today unless you give `billing_anchor_day` or `start_date` (not both; invoice collection only). With an anchor other than today the first period is short and its fee prorated by days. ' +
+        'A past `start_date` invoices no past period (months before the current one can still have invoices attached). ' +
+        'On a plan with `bill_base: "advance"` the first fee is invoiced NOW and cannot be undone, only voided: confirm with the user. If that invoice fails, `warning` says so and the first close bills it.',
       input: z.object({
         customer_id,
         plan_id: plan_ref,
         collection: z.enum(['invoice', 'provider']).optional().describe('Who collects: invoice (default) or provider.'),
+        billing_anchor_day: z.number().int().min(1).max(31).optional().describe('The day of the month periods start on; a shorter month uses its last day.'),
+        start_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe('When the subscription began, YYYY-MM-DD in the organization\'s time zone, not in the future; its day is the anchor.'),
       }),
       access: 'write',
       permission: 'billing.subscribe',
-      run: async (ctx: { clients: BillingMcpClients }, a: { customer_id: string; plan_id: string; collection?: 'invoice' | 'provider' }) => ({
-        subscription: await ctx.clients.billing.createSubscription(a),
-      }),
+      run: async (ctx: { clients: BillingMcpClients }, a: { customer_id: string; plan_id: string; collection?: 'invoice' | 'provider'; billing_anchor_day?: number; start_date?: string }) => {
+        const { warning, ...subscription } = await ctx.clients.billing.createSubscription(a)
+        return { subscription, ...(warning ? { warning } : {}) }
+      },
     }),
 
     defineTool({
@@ -202,13 +213,19 @@ export function billingTools(): McpTool<BillingMcpClients>[] {
       name: 'billing_cancel_subscription',
       title: 'Cancel a subscription',
       description:
-        'Ends a subscription now and returns it. WRITES, and it cannot be undone: the customer would have to be subscribed again. Ask the user to confirm first. ' +
+        'Ends a subscription and returns it. WRITES, and it cannot be undone: the customer would have to be subscribed again. Ask the user to confirm first. ' +
+        'Without `at_period_end` it ends NOW: an invoice-collected one first has its current period invoiced up to today (the fee by days, plus usage); if that invoice fails (`invoice_failed`) nothing is canceled. A fee already invoiced in advance is not credited. ' +
+        'With `at_period_end: true` it stays active until the period ends, and the close then invoices it and ends it (`not_invoice_collected` for a provider-collected one). ' +
         'Give a `reason`, kept on the record. A subscription a payment provider collects is refused with `managed_by_provider` (it ends at the provider); an ended one with `already_canceled`.',
-      input: z.object({ ref: REF, reason: z.string().optional().describe('Why it is ended; kept on the record.') }),
+      input: z.object({
+        ref: REF,
+        reason: z.string().optional().describe('Why it is ended; kept on the record.'),
+        at_period_end: z.boolean().optional().describe('Keep it until the current period ends instead of ending it now.'),
+      }),
       access: 'write',
       permission: 'billing.subscribe',
-      run: async (ctx: { clients: BillingMcpClients }, a: { ref: string; reason?: string }) => ({
-        subscription: await ctx.clients.billing.cancelSubscription(a.ref, a.reason),
+      run: async (ctx: { clients: BillingMcpClients }, a: { ref: string; reason?: string; at_period_end?: boolean }) => ({
+        subscription: await ctx.clients.billing.cancelSubscription(a.ref, a.reason, a.at_period_end ? { at_period_end: true } : {}),
       }),
     }),
 
@@ -288,17 +305,21 @@ export function billingTools(): McpTool<BillingMcpClients>[] {
         'Creates a plan and returns it. WRITES to the organization\'s price list; the prices are the seller\'s decision, so confirm them with the user. `code` is unique (`code_taken`). ' +
         'A plan is a recurring base fee plus a `charges` entry for each metered metric; every charge must name a metric that exists and is not archived (`unknown_metric`, `metric_archived`). Money is integer cents: 29.00 is 2900. ' +
         'A charge is priced either in whole cents per unit (`unit_amount_cents`) or, when that is not a whole cent, by an exact `unit_price` of `amount_cents` per `per_units` units (1.00 per 21 900 units is { amount_cents: 100, per_units: 21900 }). Usage is rated exactly and only the line total is rounded, half up, to a cent. ' +
-        'The only interval is monthly. A plan with no base fee and no charges is a free plan.',
+        'The only interval is monthly. A plan with no base fee and no charges is a free plan. ' +
+        '`included_usage_cents` includes that much usage in the fee; `bill_base: "advance"` invoices the fee as each period opens; `product_id` on the plan and on each charge goes onto the invoice lines.',
       input: z.object({
-        code: z.string().min(1).describe('A short unique code, e.g. pro.'),
+        code: z.string().min(1).describe('A short unique code, e.g. pro: 2-40 characters, lowercase letters, digits, - and _, starting with a letter or digit, and not shaped like a short id (`bad_code`).'),
         name: z.string().min(1).describe('A display name.'),
         currency: z.string().length(3).describe('ISO 4217 code, e.g. EUR, USD, TRY.'),
         base_amount_cents: z.number().int().min(0).optional().describe('The recurring base fee in integer cents; default 0 (usage only).'),
         charges: z.array(Charge).optional().describe('A per-unit price for each metered metric.'),
+        included_usage_cents,
+        bill_base,
+        product_id: z.string().min(1).max(200).optional().describe(PLAN_PRODUCT),
       }),
       access: 'write',
       permission: 'billing.configure',
-      run: async (ctx: { clients: BillingMcpClients }, a: { code: string; name: string; currency: string; base_amount_cents?: number; charges?: z.infer<typeof Charge>[] }) => ({
+      run: async (ctx: { clients: BillingMcpClients }, a: { code: string; name: string; currency: string; base_amount_cents?: number; charges?: z.infer<typeof Charge>[]; included_usage_cents?: number; bill_base?: 'arrears' | 'advance'; product_id?: string }) => ({
         plan: await ctx.clients.billing.createPlan(a),
       }),
     }),
@@ -307,19 +328,22 @@ export function billingTools(): McpTool<BillingMcpClients>[] {
       name: 'billing_update_plan',
       title: 'Edit a plan',
       description:
-        'Changes a plan\'s name, base fee and/or REPLACES all its charges, and returns it. WRITES to the price list; confirm with the user. Send the full new list of charges, not a delta. ' +
+        'Changes a plan\'s name, base fee, included usage, bill_base and/or product_id, and/or REPLACES all its charges, and returns it. WRITES to the price list; confirm with the user. Send the full new list of charges, not a delta (a charge sent without draws_on_included or product_id gets the default). ' +
         'It changes what the next close rates for every subscription on the plan; periods already closed are not touched. Charges are priced as in billing_create_plan (`unit_amount_cents` or an exact `unit_price`). An archived plan cannot be edited. Nothing to change is refused.',
       input: z.object({
         ref: plan_ref,
         name: z.string().min(1).optional(),
         base_amount_cents: z.number().int().min(0).optional().describe('The new recurring base fee in integer cents.'),
         charges: z.array(Charge).optional().describe('The complete new set of charges.'),
+        included_usage_cents,
+        bill_base,
+        product_id: z.string().min(1).max(200).nullable().optional().describe(`${PLAN_PRODUCT} null clears it.`),
       }),
       access: 'write',
       permission: 'billing.configure',
-      async run(ctx: { clients: BillingMcpClients }, a: { ref: string; name?: string; base_amount_cents?: number; charges?: z.infer<typeof Charge>[] }) {
+      async run(ctx: { clients: BillingMcpClients }, a: { ref: string; name?: string; base_amount_cents?: number; charges?: z.infer<typeof Charge>[]; included_usage_cents?: number; bill_base?: 'arrears' | 'advance'; product_id?: string | null }) {
         const { ref, ...patch } = a
-        if (Object.keys(patch).length === 0) throw Object.assign(new Error('Send name, base_amount_cents and/or charges'), { code: 'nothing_to_update', status: 400 })
+        if (Object.keys(patch).length === 0) throw Object.assign(new Error('Send name, base_amount_cents, charges, included_usage_cents, bill_base and/or product_id'), { code: 'nothing_to_update', status: 400 })
         return { plan: await ctx.clients.billing.updatePlan(ref, patch) }
       },
     }),
@@ -382,7 +406,7 @@ export function billingTools(): McpTool<BillingMcpClients>[] {
       title: 'Close periods and raise invoices',
       description:
         'Rates every subscription whose period has ended and raises and FINALIZES one invoice for each (invoice-service numbers it and it is owed). WRITES, and the invoices cannot be undone, only voided: ask the user to confirm first, and use billing_rate_subscription to show them what is due. ' +
-        'It is safe to run twice: a period is closed once, a second run skips it (`already_closed`). A period with an attached invoice is closed without a new one (`invoice_attached`). Subscriptions a payment provider collects are skipped. ' +
+        'It is safe to run twice: a period is closed once, a second run skips it (`already_closed`). A period with an attached invoice is closed without a new one (`invoice_attached`), unless a next period\'s advance fee is due. Subscriptions a payment provider collects are skipped. On a plan billed in advance the invoice also carries the next period\'s fee; a subscription set to cancel at period end is invoiced its last period and ended. ' +
         'Give `subscription_id` for one subscription only; `force` closes the current period before it ends (invoice only, the period does not roll). `due_at` is the invoices\' due date in epoch milliseconds. Returns `report` with `closed` and `skipped` entries.',
       input: z.object({
         subscription_id: REF.optional().describe('One subscription; omit for every one that is due.'),

@@ -1,5 +1,5 @@
-import type { Aggregation, Interval, SubscriptionStatus, Collection } from './events.js'
-export type { Aggregation, Interval, SubscriptionStatus, Collection } from './events.js'
+import type { Aggregation, Interval, SubscriptionStatus, Collection, BillBase } from './events.js'
+export type { Aggregation, Interval, SubscriptionStatus, Collection, BillBase } from './events.js'
 
 // ── read-model rows (snake_case) ──────────────────────────────────────────────
 
@@ -27,6 +27,11 @@ export interface PlanRow {
   charges: string // JSON
   /** JSON `{ key: integer | null }`; NULL on plans written before limits existed. */
   limits: string | null
+  /** NULL reads as 0. */
+  included_usage_cents: number | null
+  /** NULL reads as `arrears`. */
+  bill_base: BillBase | null
+  product_id: string | null
   /** NULL until archived: an archived plan keeps its row and is still rated on the subscriptions it has. */
   archived: boolean | null
   created_at: number
@@ -73,6 +78,10 @@ export interface ChargeDto {
   unit_amount_cents: number
   /** The exact price: `amount_cents` per `per_units` units. `{ amount_cents: unit_amount_cents, per_units: 1 }` for a charge priced in whole cents. */
   unit_price: UnitPrice
+  /** Whether the plan's `included_usage_cents` pays for this charge. Default true; false for a flat charge such as an address. */
+  draws_on_included: boolean
+  /** The catalog product its invoice lines carry; null when none. billing does not check it against a catalog. */
+  product_id: string | null
 }
 
 /**
@@ -99,6 +108,10 @@ export interface ChargeInput {
   unit_amount_cents?: number
   /** An exact price per N units (see `UnitPrice`). Give this OR `unit_amount_cents`, not both. */
   unit_price?: UnitPrice
+  /** Whether the plan's included usage pays for this charge (default true; false for a flat charge). */
+  draws_on_included?: boolean
+  /** A catalog product id, put on this charge's invoice lines. */
+  product_id?: string
   /** @deprecated Send `metric_code`. */
   metricCode?: string
   /** @deprecated Send `unit_amount_cents`. */
@@ -123,6 +136,12 @@ export interface PlanDto {
   charges: ChargeDto[]
   /** The plan's limits; `{}` when it has none. */
   limits: Limits
+  /** Usage up to this amount a period is included in the fee (the charges with `draws_on_included`); 0 for none. */
+  included_usage_cents: number
+  /** When the base fee is invoiced: at the period's close (`arrears`) or when it opens (`advance`). */
+  bill_base: BillBase
+  /** The catalog product the base fee's invoice lines carry; null when none. */
+  product_id: string | null
   /** Archived: hidden from lists (unless asked) and refused by new subscriptions; still readable and rated on the ones it has. */
   archived: boolean
   created_at: number
@@ -161,6 +180,12 @@ export interface CreatePlanInput {
   charges?: ChargeInput[]
   /** Optional limits of the plan (needs `billing.configure`, as the rest of the plan). */
   limits?: Limits
+  /** Usage up to this amount a period is included in the fee; default 0. */
+  included_usage_cents?: number
+  /** `arrears` (default) or `advance`. */
+  bill_base?: BillBase
+  /** A catalog product id for the base fee's invoice line. */
+  product_id?: string
   /** @deprecated Send `base_amount_cents`. */
   baseAmountCents?: number
 }
@@ -170,6 +195,10 @@ export interface UpdatePlanInput {
   charges?: ChargeInput[]
   /** REPLACES the plan's limits (`{}` clears them). Applies to its subscriptions at once. */
   limits?: Limits
+  included_usage_cents?: number
+  bill_base?: BillBase
+  /** `null` clears it. */
+  product_id?: string | null
   /** @deprecated Send `base_amount_cents`. */
   baseAmountCents?: number
 }
@@ -195,6 +224,11 @@ export interface SubscriptionRow {
   ended_reason: string | null
   /** JSON `{ key: integer | null }`; NULL when the subscription has no override. */
   limits_override: string | null
+  /** NULL when the subscription is not anchored. */
+  billing_anchor_day: number | null
+  time_zone: string | null
+  /** The reason given with a cancel at period end. */
+  cancel_reason: string | null
   current_period_start: number
   current_period_end: number
   started_at: number
@@ -224,6 +258,10 @@ export interface SubscriptionDto {
   limits: Limits
   /** What was set for this customer alone; `{}` when nothing was. */
   limits_override: Limits
+  /** The day of the month its periods start on (1-31), when created with one; a shorter month clamps to its last day. */
+  billing_anchor_day: number | null
+  /** The time zone the anchor is counted in; null when the subscription is not anchored. */
+  time_zone: string | null
   current_period_start: number
   current_period_end: number
   started_at: number
@@ -272,6 +310,16 @@ export interface CreateSubscriptionInput {
    * A free plan is `active` either way.
    */
   collection?: Collection
+  /**
+   * The day of the month periods start on (1-31, a shorter month clamps). The first period runs from now to the next one,
+   * its fee prorated by days. Give this OR `start_date`. Invoice collection only.
+   */
+  billing_anchor_day?: number
+  /**
+   * `YYYY-MM-DD` in the organization's time zone, not in the future; its day is the anchor. With a past date the current
+   * period is the anchor period containing now, and no earlier period is invoiced.
+   */
+  start_date?: string
   /** @deprecated Send `customer_id`. */
   customerId?: string
   /** @deprecated Send `plan_id`. */
@@ -373,6 +421,12 @@ export interface RatedLineDto {
   unit_price_text: string
   /** The line total in whole cents: quantity × unit price computed exactly and rounded half up, once. */
   amount_cents: number
+  draws_on_included: boolean
+  product_id: string | null
+  /** The part of `amount_cents` the plan's included usage pays for. */
+  covered_cents: number
+  /** `amount_cents` − `covered_cents`: what is invoiced for this line. */
+  overage_cents: number
 }
 export interface RatedLineDeprecated {
   /** @deprecated Read `metric_code`. */
@@ -384,7 +438,7 @@ export interface RatedLineDeprecated {
 }
 export type RatedLine = RatedLineDto & RatedLineDeprecated
 
-/** What a subscription's period would bill: base fee + rated usage lines. */
+/** What a subscription's period close would bill. */
 export interface PeriodRatingDto {
   subscription_id: string
   plan_code: string
@@ -392,10 +446,19 @@ export interface PeriodRatingDto {
   period: number
   period_start: number
   period_end: number
+  /** This period's own fee as the close would invoice it: prorated for a short period, 0 when it was invoiced in advance. */
   base_amount_cents: number
   lines: RatedLineDto[]
+  /** What the close would invoice: `base_amount_cents` + the lines' `overage_cents` + `advance_fee_cents`. */
   total_cents: number
-  /** An invoice issued elsewhere is attached to the period: the close raises none, and `total_cents` is 0. */
+  included_usage_cents: number
+  /** How much of the usage the included amount pays for. */
+  covered_cents: number
+  /** The next period's fee the close would invoice in advance (`bill_base: 'advance'`), else 0. */
+  advance_fee_cents: number
+  /** Days charged out of the days of a full period, for a short period; null for a full one. */
+  proration: { days: number; of_days: number } | null
+  /** An invoice issued elsewhere is attached to the period: the close invoices neither its fee nor its usage. */
   invoice_attached: boolean
 }
 export interface PeriodRatingDeprecated {
@@ -425,6 +488,31 @@ export interface CloseRow {
   currency: string
   /** NULL on closes written before 1.3.0. */
   period_end: number | null
+  /** JSON `CoveredUsage[]`; NULL on closes written before 1.4.0 and on a plan with no charges. */
+  usage: string | null
+  /** The next period whose fee this close's invoice carries in advance, and that fee; NULL when none. */
+  advance_period: number | null
+  advance_fee_cents: number | null
+  created_at: number
+}
+
+/** What the close recorded per metric: the rated total, the part the included usage paid for, and the rest. */
+export interface CoveredUsage {
+  metric_code: string
+  total_cents: number
+  covered_cents: number
+  overage_cents: number
+}
+
+/** The first advance fee of a subscription on a `bill_base: 'advance'` plan. */
+export interface FeeRow {
+  id: string
+  subscription_id: string
+  period: number
+  period_end: number
+  invoice_id: string
+  total_cents: number
+  currency: string
   created_at: number
 }
 
@@ -440,14 +528,17 @@ export interface AttachmentRow {
   created_at: number
 }
 
-/** One invoice of a subscription: raised by a period close (`close`), or issued elsewhere and attached (`attached`). */
+/**
+ * One invoice of a subscription: raised by a period close or a cancel (`close`), the first fee of an advance plan (`fee`),
+ * or issued elsewhere and attached (`attached`).
+ */
 export interface SubscriptionInvoice {
   period_start: number
   period_end: number
   invoice_id: string
   total_cents: number
   currency: string
-  kind: 'close' | 'attached'
+  kind: 'close' | 'fee' | 'attached'
   /** With `expand: 'invoice'`: the series' counter, the printed number and the payment status from invoice-service. */
   number?: number | null
   number_text?: string | null
@@ -472,6 +563,14 @@ export interface AttachInvoiceInput {
   /** The period it covers (closed, current, or up to 60 months before the first): its start in epoch ms, or a date (UTC) inside it, `YYYY-MM-DD`. */
   period_start: number | string
 }
+
+export interface CancelSubscriptionOptions {
+  /** Keep it active until the current period ends; the close then invoices that period and ends it. Invoice collection only. */
+  at_period_end?: boolean
+}
+
+/** What a create answers: the subscription, and `warning` when a first advance fee could not be invoiced. */
+export type CreatedSubscription = Subscription & { warning?: string }
 
 /** The outcome of closing one subscription-period. */
 export interface CloseResultDto {

@@ -1,6 +1,6 @@
 {
   "name": "@baseworks/billing",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "description": "Billing capability: typed HTTP client, event catalog, projections, and CLI plugin for billing-service (usage-based billing: metrics, plans, subscriptions, usage). Contract-first, versioned with the service.",
   "type": "module",
   "publishConfig": {

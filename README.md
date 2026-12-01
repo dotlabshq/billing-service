@@ -65,7 +65,7 @@ under `/api`.
 | `POST` | `/subscriptions` | `billing.subscribe` — subscribe a customer to a plan (`collection: invoice \| provider`); one live subscription per customer |
 | `POST` | `/subscriptions/:ref/plan` | `billing.subscribe` — move an invoice-collected subscription to another plan |
 | `PATCH` | `/subscriptions/:ref` | `billing.configure` — set `limits_override`, a deal with one customer |
-| `POST` | `/subscriptions/:ref/cancel` | `billing.subscribe` — cancel (a provider-linked one ends at the provider) |
+| `POST` | `/subscriptions/:ref/cancel` | `billing.subscribe` — cancel now (invoicing the current period up to today) or `at_period_end` (a provider-linked one ends at the provider) |
 | `PUT` | `/subscriptions/:ref/provider` | a payment provider's **service token only**, no permission names it; idempotent |
 | `GET` | `/subscriptions/:ref/rating` | `billing.read` — rate the period (`?period`): base + usage, no invoice |
 | `GET` | `/usage` | `billing.read` — list usage (`?subscription`, `?period`) |
@@ -90,8 +90,35 @@ period, so old invoices show there too: whole calendar months stepped back from 
 end), at most 60. `period_start` in epoch ms names a start; a UTC date picks the period that contains it. Further back is
 `unknown_period`, which gives `earliest_period_start`. Billing never closes or invoices those months.
 
-Periods are calendar months in UTC. A day the month lacks clamps to its last day and the cycle returns to the day the
+Without an anchor (1.4.0), periods are calendar months in UTC. A day the month lacks clamps to its last day and the cycle returns to the day the
 subscription started: Jan 31 → Feb 28 → Mar 31.
+
+## Anchors, included usage, advance fees, cancel (1.4.0)
+
+**Anchor.** `POST /subscriptions` takes `billing_anchor_day` (1-31) or `start_date` (`YYYY-MM-DD`, its day is the anchor, not
+in the future); not for provider collection. Periods run from local midnight of one anchor day to the next, in the
+organization's time zone (invoice-service numbering `time_zone`, UTC if unset); a day the month lacks clamps and the anchor
+does not drift. With an anchor day other than today the first period is short and its fee is prorated by days over the full
+anchor period containing it, rounded half up once. With a past `start_date` the current period is the one containing now;
+nothing earlier is created or invoiced, and those months (and up to 60 before the start date) take attached invoices. Without
+either field periods run as before. A plan change keeps the anchor.
+
+**Included usage.** A plan's `included_usage_cents` pays for the charges with `draws_on_included` (default true; false for a
+flat charge). Covered = `min(included, Σ drawing amounts)`, split pro rata, the leftover cents to the largest amount. The
+invoice carries the fee, one "usage above the included" line per drawing metric with an overage, and the other charges as
+usual. It is not prorated for a short period.
+
+**Fee in advance.** `bill_base: 'advance'`: the first fee is invoiced at subscribe (event `FeeInvoiced`; if it fails the
+answer has `warning` and the first close bills it). Each close then invoices the ended period's usage and the next period's
+fee together. Default `arrears`.
+
+**Product.** `product_id` on a plan and on each charge goes onto every invoice line raised for it. No catalog check.
+
+**Cancel.** `{ "at_period_end": true }`: stays active, and the close that ends the period invoices it (overage only on an
+advance plan) and cancels. Without it an invoice-collected subscription is invoiced up to today (days used, the day of the
+cancel included, plus usage) and ended; `502 invoice_failed` leaves it as it was. A fee already invoiced is not credited.
+
+**Plan codes** (new ones): `^[a-z0-9][a-z0-9_-]{1,39}$`, and not shaped like a short id.
 
 ## Archiving meters and plans (1.2.0)
 
@@ -141,7 +168,7 @@ Stated by `src/__tests__/verify-behavior.test.ts`; none of this was changed in 1
   invoice. `force` on a period that has not ended invoices it without rolling (repeating it is skipped as `already_closed`); on a period that ended long ago it is the natural close.
   Usage recorded today lands in the period the subscription is *in* (`current_period_start`), which can be long over, and is billed with that period. The invoice is issued
   when the close runs: only `due_at` (if given) is sent, never an issue date or the period.
-- **Products.** Subscription invoice lines carry **no** catalog product: `description`, `quantity` and `unit_price_cents` only; a plan or charge has no product field.
+- **Products.** Since 1.4.0 a line carries `product_id` when its plan or charge has one; without one it is as before.
 - **VAT.** The plan's price goes to invoice-service **as is** (`50.00` is `unit_price_cents: 5000`): the draft body is `{ customer_id, currency, lines }`, with no tax field, rate or
   inclusive/exclusive flag, and the invoice's total equals its subtotal with no tax. In effect the price is the whole amount invoiced; whether it is VAT-inclusive is not said anywhere.
 
