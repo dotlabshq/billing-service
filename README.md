@@ -85,6 +85,11 @@ is read the way it was meant; answers are snake_case only. The contract is [`ope
 that has an attached one. Invoices billing raises carry `metadata.billing_subscription_id` and `billing_period_start`; the link is
 kept here only, invoice-service knows no subscription. All lists take `limit`/`offset` and then answer `next_offset`.
 
+Besides the periods billing closed and the current one, an invoice can be attached to a month before the subscription's first
+period, so old invoices show there too: whole calendar months stepped back from the first start on its day (clamped to the month
+end), at most 60. `period_start` in epoch ms names a start; a UTC date picks the period that contains it. Further back is
+`unknown_period`, which gives `earliest_period_start`. Billing never closes or invoices those months.
+
 Periods are calendar months in UTC. A day the month lacks clamps to its last day and the cycle returns to the day the
 subscription started: Jan 31 → Feb 28 → Mar 31.
 

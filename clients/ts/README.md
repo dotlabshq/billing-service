@@ -74,6 +74,9 @@ await billing.attachSubscriptionInvoice(sub.id, { invoice_id: 'inv_1', period_st
 const page = await billing.listPlansPage({ limit: 100 })   // page.next_offset: null on the last page
 ```
 
+`period_start` is a period billing closed, the current one, or one of the 60 months before the first period (for invoices from
+before the subscription was in billing): its start in epoch ms, or any date inside it (UTC, `YYYY-MM-DD`).
+
 CLI: `billing subscriptions invoices <ref> [--expand]`, `billing subscriptions attach <ref> 2026-11-01=inv_1 2026-12-01=inv_2`.
 Every `billing_list_*` MCP tool takes `limit` (default 100, max 500) and `cursor`, and returns `next`.
 

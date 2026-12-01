@@ -469,7 +469,7 @@ export interface ListSubscriptionInvoicesOptions extends PageOptions {
 export interface AttachInvoiceInput {
   /** The invoice's id or short id at invoice-service: not a draft, not void, the subscription's customer's. */
   invoice_id: string
-  /** The period it covers: its start in epoch ms, or the date (UTC) it starts on, `YYYY-MM-DD`. */
+  /** The period it covers (closed, current, or up to 60 months before the first): its start in epoch ms, or a date (UTC) inside it, `YYYY-MM-DD`. */
   period_start: number | string
 }
 

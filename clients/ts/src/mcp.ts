@@ -217,13 +217,13 @@ export function billingTools(): McpTool<BillingMcpClients>[] {
       title: 'Attach invoices issued elsewhere',
       description:
         'Says which invoice, issued outside billing, belongs to which period of a subscription. WRITES, and there is no detach: show the user the pairs and ask them to confirm first. A period with an attached invoice is not invoiced again by the close. ' +
-        'Each invoice must exist (`invoice_not_found`), be finalized (`invoice_is_draft`, `invoice_void`) and be the subscription\'s customer\'s (`invoice_customer_mismatch`); a period holds one invoice (`period_already_invoiced`), and must be one billing knows: closed or current (`unknown_period`, which names them). ' +
+        'Each invoice must exist (`invoice_not_found`), be finalized (`invoice_is_draft`, `invoice_void`) and be the subscription\'s customer\'s (`invoice_customer_mismatch`); a period holds one invoice (`period_already_invoiced`). The period is one billing closed, the current one, or one of the 60 months before the first period, for invoices from before the subscription was in billing (otherwise `unknown_period`, which names the starts and the earliest attachable one). ' +
         'They are attached one at a time and a refused one does not stop the rest. Returns `{ attached, failed }`, each failed entry with its `error` and `message`.',
       input: z.object({
         ref: REF,
         invoices: z.array(z.object({
           invoice_id: z.string().min(1).describe('The invoice\'s id or short id (see invoice_list).'),
-          period_start: z.union([z.number().int(), z.string().regex(/^\d{4}-\d{2}-\d{2}$/)]).describe('The period: its start in epoch milliseconds, or the date (UTC) it starts on, YYYY-MM-DD.'),
+          period_start: z.union([z.number().int(), z.string().regex(/^\d{4}-\d{2}-\d{2}$/)]).describe('The period: its start in epoch milliseconds, or any date (UTC) inside it, YYYY-MM-DD.'),
         })).min(1).max(50),
       }),
       access: 'write',

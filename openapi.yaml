@@ -437,11 +437,11 @@ paths:
               properties:
                 invoice_id: { type: string, description: "invoice-service id or short id" }
                 period_start:
-                  description: "A period billing closed or the current one: its start in epoch ms, or that date in UTC (YYYY-MM-DD)."
+                  description: "A period billing closed, the current one, or one of the 60 months before the first period (stepped back from its start on its day, clamped to the month end). Epoch ms names its start; a UTC date (YYYY-MM-DD) picks the period that contains it."
                   oneOf: [{ type: integer }, { type: string, format: date }]
       responses:
         "201": { description: Attached }
-        "400": { description: "unknown_period (the body lists period_starts)" }
+        "400": { description: "unknown_period (the body lists period_starts, the closed and current ones, and earliest_period_start)" }
         "404": { description: subscription_not_found or invoice_not_found }
         "409": { description: "period_already_invoiced, invoice_is_draft, invoice_void, invoice_customer_mismatch, close_in_progress" }
         "502": { description: invoice_unavailable }

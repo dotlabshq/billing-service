@@ -244,8 +244,8 @@ function subscriptionsCommand(http: ApiClient, cli: string): Command {
         summary(`${res.invoices.length} invoice${res.invoices.length !== 1 ? 's' : ''}`)
       }, 'invoice_id')
     }))
-  cmd.addCommand(new Command('attach').argument('<ref>').argument('<pairs...>', '"period_start=invoice", e.g. 2026-11-01=inv_123 (the date, UTC, or epoch ms)')
-    .description('Attach invoices issued elsewhere to periods of a subscription (one per period; no detach)')
+  cmd.addCommand(new Command('attach').argument('<ref>').argument('<pairs...>', '"period_start=invoice", e.g. 2026-11-01=inv_123 (a date in the period, UTC, or its start in epoch ms)')
+    .description('Attach invoices issued elsewhere to periods of a subscription, also up to 60 months before its first (one per period; no detach)')
     .action(async (ref: string, pairs: string[]) => {
       const inputs = pairs.map((pair) => {
         const i = pair.indexOf('=')

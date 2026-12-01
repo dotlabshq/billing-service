@@ -73,6 +73,16 @@ export function addMonth(ms: number, anchorDay: number = new Date(ms).getUTCDate
   return Date.UTC(toYear, toMonth, Math.min(onCycle ? anchorDay : day, daysInMonth(toYear, toMonth)),
     d.getUTCHours(), d.getUTCMinutes(), d.getUTCSeconds(), d.getUTCMilliseconds())
 }
+/** How many months before a subscription's first period an invoice can still be attached to. */
+const HISTORY_MONTHS = 60
+/** `months` calendar months before `ms`, in UTC, on the day `ms` is on (clamped to a shorter month's end), same time of day. */
+function monthsBefore(ms: number, months: number): number {
+  const d = new Date(ms)
+  const to = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() - months, 1))
+  const [year, month] = [to.getUTCFullYear(), to.getUTCMonth()]
+  return Date.UTC(year, month, Math.min(d.getUTCDate(), daysInMonth(year, month)),
+    d.getUTCHours(), d.getUTCMinutes(), d.getUTCSeconds(), d.getUTCMilliseconds())
+}
 /** The end a close before 1.3.0 gave a period (`setMonth`, which overflows): only to show what such a close did not record. */
 function overflowingMonth(ms: number): number {
   const d = new Date(ms)
@@ -737,18 +747,36 @@ export function createStore(fb: FoldBase) {
       .map((r) => ({ period_start: r.period, period_end: r.period_end, invoice_id: r.invoice_id, total_cents: r.total_cents, currency: r.currency, kind: 'attached' }))
     return pageOfList([...closed, ...attached].sort((a, b) => b.period_start - a.period_start || a.kind.localeCompare(b.kind)), page)
   }
-  /** Attach an invoice issued elsewhere to one of the subscription's periods. One invoice per period. */
+  /** Attach an invoice issued elsewhere to one of the subscription's periods, or to a month before the first. One invoice per period. */
   async function attachInvoice(org_id: string, ref: string, input: AttachInput, audit: Audit, find: (ref: string) => Promise<FoundInvoice>): Promise<SubscriptionInvoice> {
     const sub = await subRowByRef(org_id, ref)
     if (!sub) throw new StoreError(404, 'subscription_not_found', `Subscription not found: ${ref}`)
     // The periods billing knows: those it closed and the current one. Start → end.
     const periods = new Map((await rowsOf<CloseRow>(org_id, 'closes', sub.id)).map((c) => [c.period, c.period_end ?? overflowingMonth(c.period)]))
     periods.set(sub.current_period_start, sub.current_period_end)
-    const start = [...periods.keys()].find((p) => (typeof input.period_start === 'number' ? p === input.period_start : dateOf(p) === input.period_start))
+    const known = [...periods.keys()].sort((a, b) => b - a)
+    // And the months before the first one, stepped back from its start on its day. No close ever reaches them.
+    // The first is where the subscription started (a provider may report a current period from before that).
+    const first = Math.min(sub.started_at, ...known)
+    let earliest = first
+    for (let n = 1; n <= HISTORY_MONTHS; n++) {
+      const s = monthsBefore(first, n)
+      periods.set(s, earliest)
+      earliest = s
+    }
+    // Epoch ms names a period by its start; a date, the period that contains it (the one starting that day first).
+    const wanted = input.period_start
+    let start: number | undefined
+    if (typeof wanted === 'number') start = periods.has(wanted) ? wanted : undefined
+    else if (!Number.isNaN(Date.parse(wanted)) && dateOf(Date.parse(wanted)) === wanted) { // 2027-02-30 is no date
+      const p = [...periods.keys()].sort((a, b) => b - a).find((s) => dateOf(s) <= wanted)
+      if (p !== undefined && (dateOf(p) === wanted || wanted < dateOf(periods.get(p)!))) start = p
+    }
     if (start === undefined) {
-      const known = [...periods.keys()].sort((a, b) => b - a).slice(0, 36)
+      const listed = known.slice(0, 36)
       throw new StoreError(400, 'unknown_period',
-        `The subscription has no period starting ${input.period_start}. Its periods start on: ${known.map(dateOf).join(', ')}`, { period_starts: known })
+        `The subscription has no period for ${wanted}. Its periods start on: ${listed.map(dateOf).join(', ')}. Earlier months can be attached back to the one starting ${dateOf(earliest)}`,
+        { period_starts: listed, earliest_period_start: earliest })
     }
     const taken = () => new StoreError(409, 'period_already_invoiced', `The period starting ${dateOf(start)} already has an invoice`)
     const close = await rowById<CloseRow>(org_id, 'closes', periodStreamId('close', sub.id, start))

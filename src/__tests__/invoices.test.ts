@@ -134,7 +134,7 @@ describe('attaching an invoice issued elsewhere', () => {
       expect(res.status, id).toBe(status)
       expect((await json(res)).error).toBe(error)
     }
-    for (const bad of ['2026-12-20', '2027-02-20', 5]) {
+    for (const bad of ['2022-01-19', '2027-02-20', '2027-01-32', '2026-02-30', 5]) {
       const res = await attach(s.id, 'fine', bad)
       expect(res.status, String(bad)).toBe(400)
       expect(await json(res)).toMatchObject({ error: 'unknown_period', period_starts: [s.current_period_start] })
@@ -151,6 +151,95 @@ describe('attaching an invoice issued elsewhere', () => {
     restoreOrg(); restoreOrg = arrange('member')
     expect(await json(await attach(s.id, 'fine', s.current_period_start))).toMatchObject({ error: 'forbidden', permission: 'billing.invoice.attach' })
     expect(await invoices(s.id)).toEqual([])
+  })
+})
+
+describe('attaching to a month before the subscription\'s first period', () => {
+  const T = 'T12:00:00Z' // the time of day of the subscriptions made here
+
+  it('takes it by date or by its start and lists it by period_start; a later close leaves it alone', async () => {
+    const s = await subscribed() // Jan 20 → Feb 20
+    held('nov', { total_cents: 100 }); held('dec', { total_cents: 200 }); held('now')
+    // any date inside the month picks it
+    const nov = await attach(s.id, 'nov', '2026-12-19')
+    expect(nov.status).toBe(201)
+    const novRow = { period_start: ms('2026-11-20' + T), period_end: ms('2026-12-20' + T), invoice_id: 'nov', total_cents: 100, currency: 'EUR', kind: 'attached' }
+    expect((await json(nov)).invoice).toEqual(novRow)
+    expect((await attach(s.id, 'now', s.current_period_start)).status).toBe(201)
+    const dec = await attach(s.id, 'dec', ms('2026-12-20' + T))
+    expect(dec.status).toBe(201)
+    const decRow = { period_start: ms('2026-12-20' + T), period_end: s.current_period_start, invoice_id: 'dec', total_cents: 200, currency: 'EUR', kind: 'attached' }
+    expect((await json(dec)).invoice).toEqual(decRow)
+    const before = await invoices(s.id)
+    expect(before.map((i: any) => i.invoice_id)).toEqual(['now', 'dec', 'nov'])
+    expect(before.slice(1)).toEqual([decRow, novRow])
+
+    at('2027-02-20T13:00:00Z')
+    expect((await close(s.id)).closed[0]).toMatchObject({ period: s.current_period_start, reason: 'invoice_attached' })
+    at('2027-03-20T13:00:00Z')
+    expect((await close(s.id)).closed[0]).toMatchObject({ total_cents: 5000 })
+    expect(invoicesRaised).toHaveLength(1)
+    const after = await invoices(s.id)
+    expect(after.map((i: any) => [i.kind, i.invoice_id])).toEqual([['close', 'inv_1'], ['attached', 'now'], ['attached', 'dec'], ['attached', 'nov']])
+    expect(after.slice(2)).toEqual([decRow, novRow])
+  })
+
+  it('a second invoice for the same month is 409, however it is named; the same checks hold', async () => {
+    const s = await subscribed()
+    held('first'); held('second'); held('draft', { status: 'draft' }); held('void', { status: 'void' }); held('theirs', { customer_id: 'cus_2' })
+    for (const [id, status, error] of [['draft', 409, 'invoice_is_draft'], ['void', 409, 'invoice_void'], ['theirs', 409, 'invoice_customer_mismatch'], ['ghost', 404, 'invoice_not_found']] as const) {
+      const res = await attach(s.id, id, '2026-12-20')
+      expect(res.status, id).toBe(status)
+      expect((await json(res)).error).toBe(error)
+    }
+    expect((await attach(s.id, 'first', '2026-12-20')).status).toBe(201)
+    for (const same of ['2026-12-20', '2027-01-19', ms('2026-12-20' + T)]) {
+      const res = await attach(s.id, 'second', same)
+      expect(res.status, String(same)).toBe(409)
+      expect((await json(res)).error).toBe('period_already_invoiced')
+    }
+    expect(await invoices(s.id)).toHaveLength(1)
+  })
+
+  it('goes back 60 months and no further, and says where it ends', async () => {
+    const s = await subscribed()
+    held('oldest'); held('older')
+    const earliest = ms('2022-01-20' + T)
+    for (const tooOld of ['2022-01-19', '2021-12-20', ms('2021-12-20' + T)]) {
+      const res = await attach(s.id, 'older', tooOld)
+      expect(res.status, String(tooOld)).toBe(400)
+      const refusal = await json(res)
+      expect(refusal).toMatchObject({ error: 'unknown_period', earliest_period_start: earliest, period_starts: [s.current_period_start] })
+      expect(refusal.message).toContain('back to the one starting 2022-01-20')
+    }
+    // epoch ms is a start, never a moment inside a period
+    expect((await attach(s.id, 'oldest', earliest + 1)).status).toBe(400)
+    const res = await attach(s.id, 'oldest', earliest)
+    expect(res.status).toBe(201)
+    expect((await json(res)).invoice).toMatchObject({ period_start: earliest, period_end: ms('2022-02-20' + T) })
+  })
+
+  it('a Mar 31 start clamps going back through February and returns to the 31st', async () => {
+    at('2027-03-31' + T)
+    const s = await subscribed()
+    const months = [['2027-02-28', '2027-03-31'], ['2027-01-31', '2027-02-28'], ['2026-12-31', '2027-01-31'], ['2024-02-29', '2024-03-31'], ['2024-01-31', '2024-02-29']] as const
+    for (const [from, to] of months) {
+      held(from)
+      const res = await attach(s.id, from, ms(from + T))
+      expect(res.status, from).toBe(201)
+      expect((await json(res)).invoice).toMatchObject({ period_start: ms(from + T), period_end: ms(to + T) })
+    }
+    held('again')
+    // Mar 30 is still in the period that starts Feb 28
+    expect((await attach(s.id, 'again', '2027-03-30')).status).toBe(409)
+  })
+
+  it('counts from the first period of a subscription that has since closed and rolled', async () => {
+    const { started } = await fromBefore() // started Oct 31, now in Dec 31 → Jan 31
+    held('sep')
+    const res = await attach('s-old', 'sep', '2026-10-15')
+    expect(res.status).toBe(201)
+    expect((await json(res)).invoice).toMatchObject({ period_start: ms('2026-09-30T10:00:00Z'), period_end: started })
   })
 })
 

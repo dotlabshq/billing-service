@@ -198,7 +198,7 @@ export class BillingClient {
   listSubscriptionInvoicesPage(ref: string, opts: ListSubscriptionInvoicesOptions = {}): Promise<{ invoices: SubscriptionInvoice[]; next_offset?: number | null }> {
     return this.api('GET', `/subscriptions/${ref}/invoices${query({ expand: opts.expand, limit: opts.limit, offset: opts.offset })}`)
   }
-  /** Attach an invoice issued elsewhere to one of the subscription's periods; one invoice per period. */
+  /** Attach an invoice issued elsewhere to one of the subscription's periods, or to a month before its first; one invoice per period. */
   async attachSubscriptionInvoice(ref: string, input: AttachInvoiceInput): Promise<SubscriptionInvoice> {
     return (await this.api<{ invoice: SubscriptionInvoice }>('POST', `/subscriptions/${ref}/invoices`, input)).invoice
   }
