@@ -65,12 +65,15 @@ export const invoicesRaised: { customer_id: string; currency: string; lines: unk
 export interface FakeInvoice {
   id: string; status: string; customer_id: string; currency: string; total_cents: number
   number: number | null; number_text: string | null; payment_status: string
+  display_number?: string | null
 }
 /** The rest of invoice-service: what it holds, the organization's numbering settings, and whether it answers at all. */
 export const invoiceService = {
   down: false,
   numbering: null as { time_zone: string } | null,
   book: new Map<string, FakeInvoice>(),
+  /** The document date of the series' latest numbered invoice: as at invoice-service, nothing is finalized before it. */
+  latest_date: null as string | null,
 }
 
 /** The body of every finalize call while a test ran. */
@@ -112,6 +115,7 @@ export function fakeOrgService(
   invoiceService.down = false
   invoiceService.numbering = null
   invoiceService.book.clear()
+  invoiceService.latest_date = null
   const realFetch = globalThis.fetch
   const answer = (body: unknown, status = 200) =>
     new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
@@ -130,15 +134,21 @@ export function fakeOrgService(
       // Raising an invoice is two calls: draft it, then finalize it. Only the
       // draft is a new invoice; counting both would make one close look like two.
       if (/\/invoices\/[^/]+\/finalize$/.test(url)) {
-        finalizesSent.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>)
+        const sent = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+        finalizesSent.push(sent)
         const n = invoicesRaised.length
-        return answer({ invoice: { id: `inv_${n}`, short_id: `sh${n}`, number: n, status: 'finalized' } })
+        const dated = String(sent['document_date'])
+        if (invoiceService.latest_date && dated < invoiceService.latest_date) {
+          return answer({ error: 'date_before_series', message: `Invoice 1 is already numbered and dated ${invoiceService.latest_date}: an invoice of the same series cannot be dated ${dated}` }, 409)
+        }
+        invoiceService.latest_date = dated
+        return answer({ invoice: { id: `inv_${n}`, short_id: `sh${n}`, number: n, number_text: String(n), display_number: String(n), status: 'finalized' } })
       }
       const body = JSON.parse(String(init?.body ?? '{}')) as { customer_id: string; currency: string; lines: { quantity: number; unit_price_cents: number }[] }
       invoicesRaised.push(body)
       const n = invoicesRaised.length
       const total_cents = body.lines.reduce((sum, l) => sum + Math.round(l.quantity * l.unit_price_cents), 0)
-      invoiceService.book.set(`inv_${n}`, { id: `inv_${n}`, status: 'finalized', customer_id: body.customer_id, currency: body.currency, total_cents, number: n, number_text: String(n), payment_status: 'unpaid' })
+      invoiceService.book.set(`inv_${n}`, { id: `inv_${n}`, status: 'finalized', customer_id: body.customer_id, currency: body.currency, total_cents, number: n, number_text: String(n), display_number: String(n), payment_status: 'unpaid' })
       return answer({ invoice: { id: `inv_${n}`, short_id: `sh${n}`, number: n, status: 'draft' } }, 201)
     }
     if (url.startsWith('http://customers.test')) {

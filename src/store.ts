@@ -11,7 +11,10 @@ import type {
 import * as dec from './lib/decimal.js'
 import * as per from './lib/period.js'
 import { DEFAULT_POLICY, type CancelPolicy } from './lib/policy.js'
-import { generateShortId } from '@baseworks/core'
+import {
+  generateShortId, parseDocumentDate, documentDateFromMs, compareDocumentDate, todayUtc, DocumentDateError, type DocumentDate,
+} from '@baseworks/core'
+import { parseInstant } from './lib/instant.js'
 
 export { addMonth } from './lib/period.js'
 
@@ -30,12 +33,22 @@ export interface CreateSubscriptionData {
 export interface CancelInput { reason: string; at_period_end?: boolean | undefined }
 /** Whether the caller may `billing.subscription.manage`: not held to the withdrawal window or the toggle limit. */
 export interface Caller { admin: boolean }
-export interface RecordUsageInput { subscription_id: string; metric_code: string; quantity: number; transaction_id: string }
+export interface RecordUsageInput {
+  subscription_id: string; metric_code: string; quantity: number; transaction_id: string
+  /** When it happened: epoch ms or an ISO instant. Default now. */
+  occurred_at?: number | string | undefined
+}
 export interface ProviderSubscriptionState {
   provider: string; provider_ref: string; status: 'active' | 'past_due' | 'canceled'; plan_code: string
   current_period_start: number; current_period_end: number; cancel_at_period_end: boolean; ended_reason?: string | undefined
 }
-export interface ClosePeriodsInput { subscription_id?: string | undefined; force?: boolean | undefined; as_of?: number | undefined; due_at?: number | undefined }
+export interface ClosePeriodsInput {
+  subscription_id?: string | undefined; force?: boolean | undefined; as_of?: number | undefined
+  /** The invoices' due date, a calendar day. */
+  due_date?: string | undefined
+  /** @deprecated Send `due_date`. Epoch ms, read as its UTC day (0: none). */
+  due_at?: number | undefined
+}
 
 /**
  * Who caused a write, and the request it belongs to: `auditOf(c, { org_id })` from `@baseworks/auth/hono` in a
@@ -65,8 +78,10 @@ export type Invoicer = (o: {
   lines: InvoiceLine[]
   /** Which subscription and period it is for: generic metadata, so the invoice can be traced from its own side. */
   metadata: { billing_subscription_id: string; billing_period_start: number }
-  due_at?: number
-}) => Promise<{ id: string; number: number | null }>
+  /** The invoice's business date (workspace ADR 0010): from the period it is for, never from when it is raised. */
+  document_date: DocumentDate
+  due_date?: DocumentDate
+}) => Promise<{ id: string; number: number | null; display_number: string | null }>
 
 export interface AttachInput { invoice_id: string; period_start: number | string }
 export interface PageInput { limit?: number | undefined; offset?: number | undefined }
@@ -75,6 +90,35 @@ export interface FoundInvoice { id: string; status: string; customer_id: string;
 
 /** How many months before a subscription's first period an invoice can still be attached to. */
 const HISTORY_MONTHS = 60
+/** The day `ms` falls on as an invoice's `document_date`: never a day after today (a close before the period ended). */
+function datedOn(ms: number): DocumentDate {
+  const day = documentDateFromMs(ms), today = todayUtc()
+  return compareDocumentDate(day, today) > 0 ? today : day
+}
+/** A period's invoice is dated its last day: the day the last instant of `[start, end)` falls on. */
+const lastDayOf = (end: number): DocumentDate => datedOn(end - 1)
+/** A refusal to raise one invoice that leaves the others of a close run to be raised. */
+const REFUSALS: readonly string[] = ['date_before_series', 'due_before_document_date']
+const refusalOf = (e: unknown): StoreError | null => (e instanceof StoreError && REFUSALS.includes(e.code) ? e : null)
+/** The due date a close was given, in either spelling. */
+function dueDateOf(o: ClosePeriodsInput): DocumentDate | undefined {
+  if (o.due_date !== undefined && o.due_at !== undefined) throw new StoreError(400, 'bad_request', 'Give due_date or due_at, not both')
+  try {
+    if (o.due_date !== undefined) return parseDocumentDate(o.due_date)
+    return o.due_at ? documentDateFromMs(o.due_at) : undefined
+  } catch (e) {
+    if (e instanceof DocumentDateError) throw new StoreError(400, e.code, e.message)
+    throw e
+  }
+}
+/** How far ahead of this service's clock a caller's `occurred_at` may be. */
+const CLOCK_SKEW_MS = 5 * 60_000
+/** `occurred_at`, `from` or `to` as a caller wrote it, in epoch ms. */
+function instantOf(field: string, v: number | string, edge?: 'start' | 'end'): number {
+  const ms = parseInstant(v, edge)
+  if (ms === null) throw new StoreError(400, `bad_${field}`, `${field} is epoch milliseconds or an ISO instant with a zone, e.g. 2027-01-31T23:00:00Z${edge ? ', or a day YYYY-MM-DD' : ''}`)
+  return ms
+}
 /** The page asked for; everything when nothing was. */
 export const pageOfList = <T>(all: T[], p: PageInput): T[] =>
   all.slice(p.offset ?? 0, p.limit === undefined ? undefined : (p.offset ?? 0) + p.limit)
@@ -552,17 +596,25 @@ export function createStore(fb: FoldBase, policy: CancelPolicy = DEFAULT_POLICY)
     return { subscription: (await getSubscription(org_id, id))!, ...(warning ? { warning } : {}) }
   }
   /** A period's advance fee on an invoice of its own, with its marker: a first fee, or one in a new currency. */
-  async function invoiceFee(org_id: string, sub: SubscriptionRow, plan: Plan, period: { start: number; end: number; part: { days: number; of_days: number } | null; due_at?: number }, audit: Audit, invoicer: Invoicer): Promise<void> {
+  async function invoiceFee(org_id: string, sub: SubscriptionRow, plan: Plan, period: { start: number; end: number; part: { days: number; of_days: number } | null; due_date?: DocumentDate | undefined }, audit: Audit, invoicer: Invoicer): Promise<void> {
     const { start, end, part } = period
     const cents = prorate(plan.base_amount_cents, part)
     if (cents <= 0) return
-    const inv = await invoicer({
+    // A fee in advance is dated its period's first day.
+    const inv = await raise(invoicer, {
       customer_id: sub.customer_id, currency: plan.currency, lines: [advanceLine(plan, cents, start, end, part)],
       metadata: { billing_subscription_id: sub.id, billing_period_start: start },
-      ...(period.due_at !== undefined ? { due_at: period.due_at } : {}),
-    })
+      document_date: datedOn(start),
+    }, period.due_date)
     const { fees } = scoped(org_id)
     await fees.emit(periodStreamId('fee', sub.id, start), 0, 'FeeInvoiced', { subscription_id: sub.id, period: start, period_end: end, invoice_id: inv.id, total_cents: cents, currency: plan.currency, at: Date.now() }, audit)
+  }
+  /** Raise one invoice, refusing a due date before its document date before anything is drafted. */
+  function raise(invoicer: Invoicer, o: Parameters<Invoicer>[0], due_date: DocumentDate | undefined): ReturnType<Invoicer> {
+    if (due_date && compareDocumentDate(due_date, o.document_date) < 0) {
+      throw new StoreError(409, 'due_before_document_date', `due_date ${due_date} is before the invoice's document_date ${o.document_date}`)
+    }
+    return invoicer({ ...o, ...(due_date ? { due_date } : {}) })
   }
   /** A subscription whose plan and end belong to the payment provider that collects it. */
   const managedByProvider = (r: SubscriptionRow): boolean => !!r.provider_ref
@@ -722,7 +774,10 @@ export function createStore(fb: FoldBase, policy: CancelPolicy = DEFAULT_POLICY)
   // ── usage (metering, ADR-011) ─────────────────────────────────────────────--
   const toUsage = (r: UsageRow): Usage => ({
     id: r.id, subscription_id: r.subscription_id, metric_code: r.metric_code,
-    quantity: r.quantity, period: r.period, transaction_id: r.transaction_id, created_at: r.created_at,
+    quantity: r.quantity, period: r.period, transaction_id: r.transaction_id,
+    // Recorded before 1.5.0: all that is known of when it happened is when it was recorded.
+    occurred_at: r.occurred_at ?? r.created_at,
+    created_at: r.created_at,
   })
   /** Deterministic usage stream id = the idempotency key. Re-ingest → same id → conflict. */
   function usageStreamId(subscription_id: string, transaction_id: string): string {
@@ -733,20 +788,49 @@ export function createStore(fb: FoldBase, policy: CancelPolicy = DEFAULT_POLICY)
     const res = await q.query<UsageRow>('usage', { where: { id: { eq: id } }, limit: 1 })
     return res.rows[0] ? toUsage(res.rows[0]) : null
   }
-  /** Append-only, idempotent ingest. A repeated transaction_id is a no-op (ADR-011 §1). */
+  /**
+   * The start of the period a reading that happened at `t` belongs to (workspace ADR 0010 D4): chosen by when it
+   * happened, never by when it was sent. A period that was closed, or lies before the current one, takes nothing more.
+   * A period that has ended and is not closed yet still does; so do the ones after it.
+   */
+  async function usagePeriodOf(org_id: string, sub: SubscriptionRow, t: number): Promise<number> {
+    const closedAlready = (start: number) => new StoreError(409, 'period_closed',
+      `The period ${per.dateOf(t)} falls in is closed: usage that happened then can no longer be billed`, { period_start: start })
+    // A provider sets and charges its own periods: billing knows only the current one. Its start is by the provider's clock.
+    if (collectionOf(sub) === 'provider') {
+      if (t < sub.current_period_start - CLOCK_SKEW_MS) throw closedAlready(sub.current_period_start)
+      return sub.current_period_start
+    }
+    if (t < sub.started_at) throw new StoreError(400, 'occurred_before_start', `occurred_at ${new Date(t).toISOString()} is before the subscription started`)
+    // billing moves past a period only by closing it (or never made it: before an anchored subscription's current one).
+    if (t < sub.current_period_start) throw closedAlready(sub.current_period_start)
+    let start = sub.current_period_start, end = sub.current_period_end
+    if (t >= end && sub.cancel_at_period_end) throw new StoreError(409, 'subscription_ended', `The subscription ends on ${per.dateOf(end)}: nothing after it is billed`)
+    while (t >= end) { start = end; end = periodEndFrom(sub, start) }
+    if (await rowById(org_id, 'closes', periodStreamId('close', sub.id, start))) throw closedAlready(start)
+    return start
+  }
+  /** Append-only, idempotent ingest. A repeated transaction_id is a no-op (ADR-011 §1), whenever it is repeated. */
   async function recordUsage(org_id: string, input: RecordUsageInput, audit: Audit): Promise<Usage> {
     const sub = await subRowByRef(org_id, input.subscription_id)
     if (!sub) throw new StoreError(404, 'subscription_not_found', `Subscription not found: ${input.subscription_id}`)
+    const id = usageStreamId(sub.id, input.transaction_id)
+    // Already recorded: the retry of a reading whose period has closed since is not a new reading.
+    const known = await getUsageById(org_id, id)
+    if (known) return known
     if (statusOf(sub) === 'canceled') throw new StoreError(409, 'subscription_canceled', 'Cannot record usage on a canceled subscription')
     const metric = await getMetric(org_id, input.metric_code)
     if (!metric) throw new StoreError(400, 'unknown_metric', `Unknown metric '${input.metric_code}'`)
     if (!Number.isFinite(input.quantity) || input.quantity < 0) throw new StoreError(400, 'bad_quantity', 'quantity must be a non-negative number')
-    const id = usageStreamId(sub.id, input.transaction_id)
+    const now = Date.now()
+    const occurred_at = input.occurred_at === undefined ? now : instantOf('occurred_at', input.occurred_at)
+    if (occurred_at > now + CLOCK_SKEW_MS) throw new StoreError(400, 'occurred_at_in_future', 'occurred_at is in the future')
+    const period = await usagePeriodOf(org_id, sub, occurred_at)
     const { usage } = scoped(org_id)
     try {
       await usage.emit(id, 0, 'UsageRecorded', {
         subscription_id: sub.id, metric_code: metric.code, quantity: input.quantity,
-        period: sub.current_period_start, transaction_id: input.transaction_id, at: Date.now(),
+        period, transaction_id: input.transaction_id, occurred_at, at: now,
       }, audit)
     } catch (e) {
       // Duplicate transaction_id → version-0 conflict → idempotent no-op.
@@ -754,15 +838,26 @@ export function createStore(fb: FoldBase, policy: CancelPolicy = DEFAULT_POLICY)
     }
     return (await getUsageById(org_id, id))!
   }
-  /** Newest first. With `page`, the database cuts it: usage is the list that grows without bound. */
-  async function listUsage(org_id: string, opts: { subscription_id: string; period?: number; page?: { limit: number; offset: number } }): Promise<Usage[]> {
+  /**
+   * Newest recorded first. With `page`, the database cuts it: usage is the list that grows without bound. `from` / `to`
+   * (both included) are compared with `occurred_at`; a reading from before 1.5.0 has none and is compared by when it was
+   * recorded.
+   */
+  async function listUsage(org_id: string, opts: { subscription_id: string; period?: number; from?: string; to?: string; page?: { limit: number; offset: number } }): Promise<Usage[]> {
     const sub = await subRowByRef(org_id, opts.subscription_id)
     if (!sub) throw new StoreError(404, 'subscription_not_found', `Subscription not found: ${opts.subscription_id}`)
+    const from = opts.from === undefined ? undefined : instantOf('from', opts.from, 'start')
+    const to = opts.to === undefined ? undefined : instantOf('to', opts.to, 'end')
+    if (from !== undefined && to !== undefined && from > to) throw new StoreError(400, 'bad_range', 'from is after to')
+    const within = (column: 'occurred_at' | 'created_at') => [
+      ...(from === undefined ? [] : [{ [column]: { gte: from } }]),
+      ...(to === undefined ? [] : [{ [column]: { lte: to } }]),
+    ]
+    const of: Record<string, unknown> = { subscription_id: { eq: sub.id }, ...(opts.period !== undefined ? { period: { eq: opts.period } } : {}) }
+    const where = from === undefined && to === undefined ? of
+      : { and: [of, { or: [{ and: within('occurred_at') }, { and: [{ occurred_at: { eq: null } }, ...within('created_at')] }] }] }
     const { q } = scoped(org_id)
-    const res = await q.query<UsageRow>('usage', {
-      where: { subscription_id: { eq: sub.id }, ...(opts.period !== undefined ? { period: { eq: opts.period } } : {}) },
-      sort: ['-created_at', '-id'], ...(opts.page ?? { limit: 1000 }),
-    })
+    const res = await q.query<UsageRow>('usage', { where: where as never, sort: ['-created_at', '-id'], ...(opts.page ?? { limit: 1000 }) })
     return res.rows.map(toUsage)
   }
   /** Aggregate usage readings exactly (decimals, not doubles): count the readings, add them, or take the peak. */
@@ -1009,16 +1104,18 @@ export function createStore(fb: FoldBase, policy: CancelPolicy = DEFAULT_POLICY)
    * Invoice a computed period and write its close marker. `period_end` is where what was billed ends. `raced`: a
    * concurrent run wrote the marker first.
    */
-  async function invoicePeriod(org_id: string, sub: SubscriptionRow, plan: Plan, r: Computed, o: { period_end: number; due_at?: number }, audit: Audit, invoicer: Invoicer) {
+  async function invoicePeriod(org_id: string, sub: SubscriptionRow, plan: Plan, r: Computed, o: { period_end: number; document_date: DocumentDate; due_date?: DocumentDate | undefined }, audit: Audit, invoicer: Invoicer) {
     let invoice_id = ''
     let invoice_number: number | null = null
+    let display_number: string | null = null
     if (r.total_cents > 0) {
-      const inv = await invoicer({
+      // A refusal throws here, before the marker: the period stays open, whole.
+      const inv = await raise(invoicer, {
         customer_id: sub.customer_id, currency: r.currency, lines: invoiceLines(sub, plan, r),
         metadata: { billing_subscription_id: sub.id, billing_period_start: r.period },
-        ...(o.due_at !== undefined ? { due_at: o.due_at } : {}),
-      })
-      invoice_id = inv.id; invoice_number = inv.number
+        document_date: o.document_date,
+      }, o.due_date)
+      invoice_id = inv.id; invoice_number = inv.number; display_number = inv.display_number
     }
     const { closes } = scoped(org_id)
     let raced = false
@@ -1034,7 +1131,7 @@ export function createStore(fb: FoldBase, policy: CancelPolicy = DEFAULT_POLICY)
       if (!(e instanceof FoldBaseError && e.status === 409)) throw e
       raced = true
     }
-    return { invoice_id: invoice_id || null, invoice_number, raced }
+    return { invoice_id: invoice_id || null, invoice_number, display_number, raced }
   }
   /**
    * Move a subscription whose current period has ended on: to its end if it asked for that, else to the next period, on
@@ -1070,7 +1167,7 @@ export function createStore(fb: FoldBase, policy: CancelPolicy = DEFAULT_POLICY)
     while (sub.current_period_end <= now) {
       if (!(await closed(sub))) {
         const r = await computePeriod(org_id, sub, plan, sub.current_period_start, { last: true, waive_fee: o.waive_fee })
-        await invoicePeriod(org_id, sub, plan, r, { period_end: sub.current_period_end }, audit, invoicer)
+        await invoicePeriod(org_id, sub, plan, r, { period_end: sub.current_period_end, document_date: lastDayOf(sub.current_period_end) }, audit, invoicer)
       }
       if (sub.cancel_at_period_end) return // it ended there
       await rollOrEnd(org_id, sub, audit)
@@ -1081,54 +1178,58 @@ export function createStore(fb: FoldBase, policy: CancelPolicy = DEFAULT_POLICY)
     }
     if (await closed(sub)) return
     const r = await computePeriod(org_id, sub, plan, sub.current_period_start, { until: now, waive_fee: o.waive_fee })
-    await invoicePeriod(org_id, sub, plan, r, { period_end: Math.max(sub.current_period_start, now) }, audit, invoicer)
+    // Dated the day it is canceled.
+    await invoicePeriod(org_id, sub, plan, r, { period_end: Math.max(sub.current_period_start, now), document_date: datedOn(now) }, audit, invoicer)
   }
-  /** The next period's advance fee when the plan taking over bills in another currency: it could not be on the close. */
-  async function invoiceNewCurrencyFee(org_id: string, sub: SubscriptionRow, due_at: number | undefined, audit: Audit, invoicer: Invoicer): Promise<void> {
-    if (sub.cancel_at_period_end) return
+  /** The plan whose advance fee the next period needs on an invoice of its own: another currency, so not on the close. */
+  async function newCurrencyFeeDue(org_id: string, sub: SubscriptionRow): Promise<Plan | null> {
+    if (sub.cancel_at_period_end) return null
     const next = await pendingPlan(org_id, sub)
-    if (!next || next.bill_base !== 'advance' || next.currency === sub.currency) return
-    const start = sub.current_period_end
-    if (await feeInvoiced(org_id, sub.id, start)) return
-    await invoiceFee(org_id, sub, next, { start, end: periodEndFrom(sub, start), part: null, ...(due_at !== undefined ? { due_at } : {}) }, audit, invoicer)
+    if (!next || next.bill_base !== 'advance' || next.currency === sub.currency) return null
+    return (await feeInvoiced(org_id, sub.id, sub.current_period_end)) ? null : next
   }
-  /** Close one subscription's current period: rate → invoice → marker → roll. Each
-   *  step is guarded so a re-run (or a resumed crash) converges to one invoice. */
-  async function closeOne(org_id: string, sub: SubscriptionRow, opts: { due_at?: number; as_of: number }, audit: Audit, invoicer: Invoicer): Promise<CloseResult> {
-    const period = sub.current_period_start
-    const existing = await rowById<CloseRow>(org_id, 'closes', periodStreamId('close', sub.id, period))
-    let invoice_id: string | null = existing ? (existing.invoice_id || null) : null
-    let invoice_number: number | null = null
-    let total_cents = existing?.total_cents ?? 0
-    let currency = existing?.currency ?? sub.currency
-    let wasClosed = !!existing
-    let attached = false
-
-    if (!existing) {
-      const plan = await getPlan(org_id, sub.plan_id)
-      if (!plan) throw new StoreError(404, 'plan_not_found', `Plan not found: ${sub.plan_id}`)
-      const r = await computePeriod(org_id, sub, plan, period)
-      total_cents = r.total_cents; currency = r.currency
-      const done = await invoicePeriod(org_id, sub, plan, r, { period_end: sub.current_period_end, ...(opts.due_at !== undefined ? { due_at: opts.due_at } : {}) }, audit, invoicer)
-      invoice_id = done.invoice_id; invoice_number = done.invoice_number
-      wasClosed = done.raced // a concurrent run closed it first
-      attached = r.invoice_attached && !invoice_id // the period has its invoice: none is raised for it
+  /** One result of a close run, nothing invoiced unless `of` says so. */
+  const resultOf = (sub: SubscriptionRow, of: Partial<CloseResult> & Pick<CloseResult, 'status'>): CloseResult => ({
+    subscription_id: sub.id, subscription_short_id: sub.short_id, period: sub.current_period_start,
+    invoice_id: null, invoice_number: null, display_number: null, total_cents: 0, currency: sub.currency, ...of,
+  })
+  /** Close one subscription's current period: rate → invoice → marker. The roll is the run's next step. Each step is
+   *  guarded so a re-run (or a resumed crash) converges to one invoice. */
+  async function closeOne(org_id: string, sub: SubscriptionRow, due_date: DocumentDate | undefined, audit: Audit, invoicer: Invoicer): Promise<CloseResult> {
+    const existing = await rowById<CloseRow>(org_id, 'closes', periodStreamId('close', sub.id, sub.current_period_start))
+    if (existing) {
+      return resultOf(sub, { invoice_id: existing.invoice_id || null, total_cents: existing.total_cents, currency: existing.currency, status: 'skipped', reason: 'already_closed' })
     }
-
-    // Roll forward (or end it) ONLY once the period has actually ended. This keeps `--force`
-    // idempotent: a forced close of a not-yet-ended period invoices it but does NOT
-    // advance, so a repeat force hits the existing marker and skips (no second invoice,
-    // no double month-jump). A naturally-due period (end ≤ now) still rolls, and the
-    // resumable-crash case (marker committed, roll didn't) re-rolls on the next run.
-    if (sub.current_period_end <= opts.as_of && statusOf(sub) === 'active') {
-      await invoiceNewCurrencyFee(org_id, sub, opts.due_at, audit, invoicer)
-      await rollOrEnd(org_id, sub, audit)
-    }
-    return { subscription_id: sub.id, subscription_short_id: sub.short_id, period, invoice_id, invoice_number, total_cents, currency, status: wasClosed ? 'skipped' : 'closed', ...(wasClosed ? { reason: 'already_closed' } : attached ? { reason: 'invoice_attached' } : {}) }
+    const plan = await getPlan(org_id, sub.plan_id)
+    if (!plan) throw new StoreError(404, 'plan_not_found', `Plan not found: ${sub.plan_id}`)
+    const r = await computePeriod(org_id, sub, plan, sub.current_period_start)
+    const done = await invoicePeriod(org_id, sub, plan, r, { period_end: sub.current_period_end, document_date: lastDayOf(sub.current_period_end), due_date }, audit, invoicer)
+    const attached = r.invoice_attached && !done.invoice_id // the period has its invoice: none is raised for it
+    return resultOf(sub, {
+      invoice_id: done.invoice_id, invoice_number: done.invoice_number, display_number: done.display_number,
+      total_cents: r.total_cents, currency: r.currency,
+      ...(done.raced ? { status: 'skipped', reason: 'already_closed' } : { status: 'closed', ...(attached ? { reason: 'invoice_attached' } : {}) }),
+    })
   }
-  /** Walk due active subscriptions and close each period. Idempotent + resumable. */
+  /** One invoice a close run may still raise, and the date it would carry. */
+  interface Step { kind: 'close' | 'fee'; sub: SubscriptionRow; document_date: DocumentDate }
+  const closeStep = (sub: SubscriptionRow): Step => ({ kind: 'close', sub, document_date: lastDayOf(sub.current_period_end) })
+  const oldestFirst = (a: Step, b: Step): number =>
+    compareDocumentDate(a.document_date, b.document_date) || a.sub.current_period_end - b.sub.current_period_end || (a.sub.id < b.sub.id ? -1 : 1)
+  /**
+   * Walk due active subscriptions and close each period. Idempotent + resumable.
+   *
+   * invoice-service refuses a finalize dated before the series' latest numbered invoice, so a run raises what it raises
+   * oldest first across all the subscriptions, a fee in a new currency (dated the next period's first day) in its own
+   * turn. A run over the whole organization therefore closes every period that has ended: stopping at one per
+   * subscription would date one's newer period ahead of another's older one, which could then never be closed. A run for
+   * one named subscription closes one period, its oldest, and so moves the series no further than it has to.
+   * A refusal stops that subscription alone, in the report.
+   */
   async function closePeriods(org_id: string, opts: ClosePeriodsInput, audit: Audit, invoicer: Invoicer): Promise<{ closed: CloseResult[]; skipped: CloseResult[] }> {
-    const as_of = opts.as_of ?? Date.now()
+    const now = Date.now()
+    const as_of = opts.as_of ?? now
+    const due_date = dueDateOf(opts)
     let subs: SubscriptionRow[]
     if (opts.subscription_id) {
       const s = await subRowByRef(org_id, opts.subscription_id)
@@ -1138,15 +1239,63 @@ export function createStore(fb: FoldBase, policy: CancelPolicy = DEFAULT_POLICY)
       subs = await listSubscriptionRows(org_id, { status: 'active' })
     }
     const closed: CloseResult[] = []; const skipped: CloseResult[] = []
+    const steps: Step[] = []
     for (const sub of subs) {
       // A provider charges these itself; invoicing them here too would bill
       // the customer twice for one period.
-      if ((sub.collection ?? 'invoice') === 'provider') { skipped.push({ subscription_id: sub.id, subscription_short_id: sub.short_id, period: sub.current_period_start, invoice_id: null, invoice_number: null, total_cents: 0, currency: sub.currency, status: 'skipped', reason: 'provider_collected' }); continue }
-      if (statusOf(sub) !== 'active') { skipped.push({ subscription_id: sub.id, subscription_short_id: sub.short_id, period: sub.current_period_start, invoice_id: null, invoice_number: null, total_cents: 0, currency: sub.currency, status: 'skipped', reason: statusOf(sub) }); continue }
-      const due = opts.force || sub.current_period_end <= as_of
-      if (!due) { skipped.push({ subscription_id: sub.id, subscription_short_id: sub.short_id, period: sub.current_period_start, invoice_id: null, invoice_number: null, total_cents: 0, currency: sub.currency, status: 'skipped', reason: 'not_due' }); continue }
-      const r = await closeOne(org_id, sub, { as_of, ...(opts.due_at !== undefined ? { due_at: opts.due_at } : {}) }, audit, invoicer)
-      ;(r.status === 'closed' ? closed : skipped).push(r)
+      if ((sub.collection ?? 'invoice') === 'provider') { skipped.push(resultOf(sub, { status: 'skipped', reason: 'provider_collected' })); continue }
+      if (statusOf(sub) !== 'active') { skipped.push(resultOf(sub, { status: 'skipped', reason: statusOf(sub) })); continue }
+      if (!(opts.force || sub.current_period_end <= as_of)) { skipped.push(resultOf(sub, { status: 'skipped', reason: 'not_due' })); continue }
+      steps.push(closeStep(sub))
+    }
+    /** Roll (or end) a subscription whose period is closed; the period it rolls into is closed too if it has ended. */
+    const moveOn = async (sub: SubscriptionRow): Promise<void> => {
+      await rollOrEnd(org_id, sub, audit)
+      if (opts.subscription_id) return
+      const next = (await subRowByRef(org_id, sub.id))!
+      if (next.current_period_start === sub.current_period_start || statusOf(next) !== 'active') return
+      // `force`, or an `as_of` ahead of the clock, reaches one period only: after it, only what has really ended.
+      if (next.current_period_end <= Math.min(as_of, now)) steps.push(closeStep(next))
+    }
+    while (steps.length) {
+      const { kind, sub } = steps.sort(oldestFirst).shift()!
+      if (kind === 'close') {
+        try {
+          const r = await closeOne(org_id, sub, due_date, audit, invoicer)
+          ;(r.status === 'closed' ? closed : skipped).push(r)
+        } catch (e) {
+          const refused = refusalOf(e)
+          if (!refused) throw e
+          skipped.push(resultOf(sub, { status: 'skipped', reason: refused.code, message: `Not closed, nothing invoiced for this period: ${refused.message}` }))
+          continue
+        }
+        // Roll forward (or end it) ONLY once the period has actually ended. This keeps `--force`
+        // idempotent: a forced close of a not-yet-ended period invoices it but does NOT
+        // advance, so a repeat force hits the existing marker and skips (no second invoice,
+        // no double month-jump). A naturally-due period (end ≤ now) still rolls, and the
+        // resumable-crash case (marker committed, roll didn't) re-rolls on the next run.
+        if (!(sub.current_period_end <= as_of && statusOf(sub) === 'active')) continue
+        if (await newCurrencyFeeDue(org_id, sub)) steps.push({ kind: 'fee', sub, document_date: datedOn(sub.current_period_end) })
+        else await moveOn(sub)
+      } else {
+        const next = await newCurrencyFeeDue(org_id, sub)
+        const start = sub.current_period_end
+        try {
+          if (next) await invoiceFee(org_id, sub, next, { start, end: periodEndFrom(sub, start), part: null, due_date }, audit, invoicer)
+        } catch (e) {
+          const refused = refusalOf(e)
+          if (!refused) throw e
+          // A date the series has passed stays passed: the subscription moves on, and that period's own close bills the
+          // fee (as when a first fee fails). A due date can be sent again, so then it waits.
+          const late = refused.code === 'date_before_series'
+          skipped.push(resultOf(sub, {
+            period: start, currency: next!.currency, status: 'skipped', reason: refused.code,
+            message: `The fee in advance of the next period was not invoiced${late ? '; the close of that period bills it' : ''}: ${refused.message}`,
+          }))
+          if (!late) continue
+        }
+        await moveOn(sub)
+      }
     }
     return { closed, skipped }
   }

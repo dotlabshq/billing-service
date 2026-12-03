@@ -500,7 +500,7 @@ paths:
         With `limit` or `offset` the answer also has `next_offset` (null on the last page); the same goes for `/metrics`,
         `/plans`, `/subscriptions` and `/usage` (`limit` 1-500).
       parameters:
-        - { name: expand, in: query, description: "Adds number, number_text and payment_status from invoice-service; a row it cannot answer for has invoice_unavailable.", schema: { type: string, enum: [invoice] } }
+        - { name: expand, in: query, description: "Adds number, number_text, display_number and payment_status from invoice-service; a row it cannot answer for has invoice_unavailable.", schema: { type: string, enum: [invoice] } }
         - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 500 } }
         - { name: offset, in: query, schema: { type: integer, minimum: 0 } }
       responses:
@@ -592,6 +592,8 @@ paths:
       parameters:
         - { name: subscription, in: query, schema: { type: string } }
         - { name: period, in: query, schema: { type: integer } }
+        - { name: from, in: query, description: "Only what occurred from here (included): epoch ms, an ISO instant with a zone, or a day YYYY-MM-DD (UTC). `400 bad_from`", schema: { type: string } }
+        - { name: to, in: query, description: "Only what occurred up to here (included); a day means the whole day. `400 bad_to`, `bad_range`", schema: { type: string } }
       responses:
         "200":
           description: Usage events
@@ -610,6 +612,9 @@ paths:
         Idempotent per `transaction_id`: the id is hashed into the stream, so
         re-sending one is a no-op rather than double-counting. Choose an id that
         identifies the event in the system producing it.
+
+        The period is chosen by `occurred_at`, not by when the reading is sent: the current one, or a later one when the
+        current has ended and is not closed yet.
       requestBody:
         required: true
         content:
@@ -622,10 +627,14 @@ paths:
                 metric_code: { type: string }
                 quantity: { type: number, minimum: 0 }
                 transaction_id: { type: string }
+                occurred_at:
+                  description: "When it happened: epoch ms or an ISO instant with a zone. Default now; at most 5 minutes ahead."
+                  oneOf: [{ type: integer }, { type: string, format: date-time }]
       responses:
+        "409": { description: "period_closed (closed, or before the current period) · subscription_ended · subscription_canceled" }
         "403": { description: "Missing billing.subscribe / billing.meter (a viewer, a read-only credential) — a service token may" }
         "201": { description: Recorded — or the reading this id already made }
-        "400": { description: Malformed body }
+        "400": { description: "Malformed body · bad_occurred_at · occurred_at_in_future · occurred_before_start" }
         "404": { description: No such subscription, or no such metric }
 
   /close:
@@ -636,6 +645,13 @@ paths:
         Walks active subscriptions whose period has ended (or one named
         subscription), rates each, raises an invoice through invoice-service,
         writes a close marker and rolls the period forward.
+
+        Each invoice is dated the period's last day (a fee in advance on its own
+        invoice: the period's first day), never after today. Over the whole
+        organization every ended period is closed, oldest first; one named
+        subscription closes one period. A period invoice-service refuses
+        (`date_before_series`: the series holds a later date) is skipped with
+        that reason and a `message`: nothing invoiced, no marker, no roll.
 
         **Idempotent and resumable.** The marker is per subscription-period, so
         re-running produces one invoice per period rather than a second one, and
@@ -658,7 +674,8 @@ paths:
                 subscription_id: { type: string }
                 force: { type: boolean }
                 as_of: { type: integer }
-                due_at: { type: integer }
+                due_date: { type: string, format: date, description: "Skips an invoice dated after it (`due_before_document_date`)" }
+                due_at: { type: integer, deprecated: true, description: "Epoch ms, read as its UTC day; not together with due_date" }
       responses:
         "403": { description: "Missing billing.configure / billing.close (a read-only credential, a member), or a service token — the price list and the close are an organization's decision" }
         "200":
@@ -831,6 +848,7 @@ components:
         quantity: { type: number }
         transaction_id: { type: string }
         period: { type: integer }
+        occurred_at: { type: integer, description: "When it happened, epoch ms; it chose the period. Before 1.5.0: when it was recorded" }
         created_at: { type: integer }
 
     Rating:
@@ -874,6 +892,8 @@ components:
         period: { type: integer }
         invoice_id: { type: [string, "null"] }
         invoice_number: { type: [integer, "null"] }
+        display_number: { type: [string, "null"] }
+        message: { type: string, description: What a refusal said }
         total_cents: { type: integer }
         currency: { type: string }
         status: { type: string, enum: [closed, already-closed, skipped] }

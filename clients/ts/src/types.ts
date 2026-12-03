@@ -375,6 +375,8 @@ export interface UsageRow {
   quantity: number
   period: number
   transaction_id: string
+  /** NULL on readings recorded before 1.5.0. */
+  occurred_at: number | null
   created_at: number
 }
 
@@ -385,6 +387,9 @@ export interface UsageDto {
   quantity: number
   period: number
   transaction_id: string
+  /** When it happened, epoch ms; it chose `period`. A reading recorded before 1.5.0 answers when it was recorded. */
+  occurred_at: number
+  /** When it was recorded (audit). */
   created_at: number
 }
 export interface UsageDeprecated {
@@ -408,6 +413,11 @@ export interface RecordUsageInput {
   quantity: number
   /** Idempotency key — unique per subscription; re-sending is a no-op. */
   transaction_id?: string
+  /**
+   * When it happened: epoch ms or an ISO instant with a zone. Default now; at most 5 minutes ahead. It chooses the
+   * period; a closed one refuses (`period_closed`).
+   */
+  occurred_at?: number | string
   /** @deprecated Send `subscription_id`. */
   subscriptionId?: string
   /** @deprecated Send `metric_code`. */
@@ -552,6 +562,8 @@ export interface SubscriptionInvoice {
   /** With `expand: 'invoice'`: the series' counter, the printed number and the payment status from invoice-service. */
   number?: number | null
   number_text?: string | null
+  /** With `expand: 'invoice'`: the number to show — the external one if the invoice has one, else `number_text`. */
+  display_number?: string | null
   payment_status?: string
   /** With `expand: 'invoice'`, when invoice-service could not be asked about this one. */
   invoice_unavailable?: boolean
@@ -634,11 +646,16 @@ export interface CloseResultDto {
   period: number
   invoice_id: string | null
   invoice_number: number | null
+  /** The raised invoice's number as it is to be shown; null when this run raised none. */
+  display_number: string | null
   total_cents: number
   currency: string
-  /** `closed` = invoiced this run; `skipped` = already closed or not yet due. */
+  /** `closed` = invoiced this run; `skipped` = already closed, not due, or refused (`reason`). */
   status: 'closed' | 'skipped'
+  /** E.g. `not_due`, `already_closed`, `date_before_series`, `due_before_document_date`. */
   reason?: string
+  /** What a refusal said. */
+  message?: string
 }
 export interface CloseResultDeprecated {
   /** @deprecated Read `subscription_id`. */
@@ -669,7 +686,9 @@ export interface ClosePeriodsInput {
   force?: boolean
   /** Treat this epoch-ms as "now" for the due check (default: now). */
   as_of?: number
-  /** Invoice due date, epoch ms. */
+  /** Due date of the invoices, `YYYY-MM-DD`. */
+  due_date?: string
+  /** @deprecated Send `due_date`. Epoch ms, read as its UTC day; not together with `due_date`. */
   due_at?: number
   /** @deprecated Send `subscription_id`. */
   subscriptionId?: string

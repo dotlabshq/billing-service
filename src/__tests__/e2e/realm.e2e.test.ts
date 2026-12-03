@@ -28,6 +28,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { FoldBase } from '../../../../foldbase/clients/ts/dist/index.js'
 // @ts-expect-error — plain ESM helper, no types
 import { bootServer, signJwt } from '../../../../foldbase/conformance/harness.mjs'
+import { addDays, todayUtc } from '@baseworks/core'
 import { loadSigningKey, mint } from '@baseworks/auth/identity'
 import { signHs256Jwt, parseJwtPayload } from '@baseworks/auth/jwt'
 import { resetAuthExchange, resetAuthVerifier } from '@baseworks/auth/hono'
@@ -287,7 +288,9 @@ describe('2. a person\'s session: price list, subscribe, meter, rate, close into
   it('an administrator closes the period: a real invoice, drafted and finalized at invoice-service with the realm token', async () => {
     const sub = (await rawFor(A.id).query('subscriptions', {})).rows[0] as Record<string, any>
     traffic.length = 0
-    const closed = await bill('POST', '/close', { token: P.dan.session, org: 'acme', body: { subscription_id: sub['id'], as_of: sub['current_period_end'] + 1, due_at: 77 } })
+    // closed before its period ended (an `as_of` ahead of the clock): the invoice is dated today, not a day to come
+    const today = todayUtc(), dueDate = addDays(today, 14)
+    const closed = await bill('POST', '/close', { token: P.dan.session, org: 'acme', body: { subscription_id: sub['id'], as_of: sub['current_period_end'] + 1, due_date: dueDate } })
     expect(closed.status).toBe(200)
     expect(closed.body['report'].closed).toHaveLength(1)
     expect(closed.body['report'].closed[0]).toMatchObject({ subscription_id: sub['id'], total_cents: 5200, invoice_number: 1, status: 'closed' })
@@ -295,7 +298,8 @@ describe('2. a person\'s session: price list, subscribe, meter, rate, close into
 
     // invoice-service really holds it: finalized, numbered, for the customer, with the lines billing sent
     const inv1 = (await inv('GET', '/invoices', { token: P.carol.session, org: 'acme' })).body['invoices'][0]
-    expect(inv1).toMatchObject({ customer_id: acme, status: 'finalized', number: 1, total_cents: 5200, due_at: 77, currency: 'EUR' })
+    expect(inv1).toMatchObject({ customer_id: acme, status: 'finalized', number: 1, total_cents: 5200, document_date: today, due_date: dueDate, currency: 'EUR' })
+    expect(closed.body['report'].closed[0].display_number).toBe(inv1.display_number)
     expect(inv1.lines.map((l: any) => [l.description, l.quantity, l.unit_price_cents])).toEqual([['standard base fee', 1, 5000], ['api_calls (100 sum)', 100, 2]])
     // VAT, verified against the real invoice-service: billing sends no tax, so the invoice has none and the plan's price is the total
     expect(inv1.total_cents).toBe(inv1.subtotal_cents)
@@ -464,7 +468,13 @@ describe('6. a machine: an organization key', () => {
   it('a write key (role member) meters, is recorded as the machine, and sets no prices', async () => {
     const made = await iam('POST', '/orgs/acme/keys', { token: P.dan.session, body: { name: 'meter', role: 'member', access: 'write' } })
     const key = made.body['secret'] as string
-    const sid = ((await rawFor(A.id).query('subscriptions', {})).rows[0] as Record<string, any>)['id']
+    // The first subscription was closed ahead of the clock above, so "now" lies in a closed period of it.
+    const first = ((await rawFor(A.id).query('subscriptions', { where: { customer_id: { eq: acme } } })).rows[0] as Record<string, any>)['id']
+    const late = await bill('POST', '/usage', { token: key, org: 'acme', body: { subscription_id: first, metric_code: 'api_calls', quantity: 1, transaction_id: 'k-0' } })
+    expect(late.status).toBe(409)
+    expect(late.body['error']).toBe('period_closed')
+    const c3 = (await cust('POST', '/customers', { token: P.ada.session, org: 'acme', body: { name: 'Gamma Ltd' } })).body['customer'].id
+    const sid = (await bill('POST', '/subscriptions', { token: P.bob.session, org: 'acme', body: { customer_id: c3, plan_id: 'standard' } })).body['subscription'].id
     const w = await bill('POST', '/usage', { token: key, org: 'acme', body: { subscription_id: sid, metric_code: 'api_calls', quantity: 7, transaction_id: 'k-1' } })
     expect(w.status).toBe(201)
     const stored = (await billingEvents(A.id)).find((e) => e.actor.startsWith('machine:'))!

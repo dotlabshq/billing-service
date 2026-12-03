@@ -315,8 +315,8 @@ describe('through a real MCP client', () => {
   it('close: one subscription or all, forced or not', async () => {
     const c = await session()
     await c.callTool({ name: 'billing_close_periods', arguments: {} })
-    await c.callTool({ name: 'billing_close_periods', arguments: { subscription_id: 's1', force: true, due_at: 5 } })
-    expect(calls).toEqual([['closePeriods', {}], ['closePeriods', { subscription_id: 's1', force: true, due_at: 5 }]])
+    await c.callTool({ name: 'billing_close_periods', arguments: { subscription_id: 's1', force: true, due_date: '2027-01-31' } })
+    expect(calls).toEqual([['closePeriods', {}], ['closePeriods', { subscription_id: 's1', force: true, due_date: '2027-01-31' }]])
   })
 
   it('a permission reader hides what the person may not do', async () => {

@@ -12,5 +12,5 @@ export default defineConfig({
   format: ['esm'],
   dts: true,
   clean: true,
-  external: ['@baseworks/cli', '@baseworks/foldbase', 'zod', 'commander', '@baseworks/mcp'],
+  external: ['@baseworks/cli', '@baseworks/core', '@baseworks/foldbase', 'zod', 'commander', '@baseworks/mcp'],
 })

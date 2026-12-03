@@ -66,6 +66,22 @@ Errors throw `BillingError` (`.status`, `.code`): `409 code_taken`,
 `409 already_canceled`, `409 subscription_canceled` (usage on a canceled sub),
 `403 forbidden` with `permission` (the action org-service says the caller lacks: `billing.read`, `.subscribe`, `.meter`, `.configure`, `.close`).
 
+## Dates (1.5.0)
+
+```ts
+await billing.recordUsage({ subscription_id: sub.id, metric_code: 'api_calls', quantity: 5, transaction_id: 'req-9',
+  occurred_at: '2027-01-31T23:50:00Z' })             // or epoch ms; default now. It chooses the period
+await billing.listUsage({ subscription_id: sub.id, from: '2027-01-01', to: '2027-01-31' })   // by occurred_at
+const r = await billing.closePeriods({ due_date: '2027-02-14' })
+// every ended period, oldest first; each entry has display_number, and a refused one reason + message
+r.skipped.filter((e) => e.reason === 'date_before_series')
+```
+
+A closed period refuses usage (`period_closed`); more than 5 minutes ahead is `occurred_at_in_future`. Invoices are dated
+the period's last day (a fee in advance: its first; an immediate cancel: that day). CLI: `billing usage record
+--occurred-at <instant>`, `billing usage ls --from 2027-01-01 --to 2027-01-31`, `billing close --due-date 2027-02-14`.
+**Needs billing-service 1.5.0 and invoice-service 2.0.0**; an older billing-service ignores `occurred_at` and `due_date`.
+
 ## Anchors, included usage, advance fees and cancel (1.4.0)
 
 ```ts
@@ -184,7 +200,7 @@ program.addCommand(buildBillingCommand({ http, cliName: 'dtab' }))
 //   plans|plan            ls · create (--base, --charge metric:price) · get · update · delete
 //   subscriptions|subs    ls (--status, --customer) · create (--customer <ref> --plan <code> [--collection]) · plan · get · cancel
 //   usage                 record (--subscription --metric --quantity --txn) · ls · rate
-//   close                 [--subscription <ref>] [--force] [--due-in <days>]
+//   close                 [--subscription <ref>] [--force] [--due-in <days> | --due-date <day>]
 ```
 
 ## MCP tools

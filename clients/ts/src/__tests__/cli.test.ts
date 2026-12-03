@@ -131,13 +131,13 @@ describe('dtab billing close', () => {
     expect(r.stdout).toContain('kg33px'); expect(r.stdout).toContain('#7'); expect(r.stdout).toContain('37.00 USD')
     expect(r.stdout).toContain('1 closed, 0 skipped')
   })
-  it('--subscription + --due-in sends subscription_id and a future due_at', async () => {
+  it('--subscription + --due-in sends subscription_id and a future due_date', async () => {
     const cap = mocks.mockPostCapture('/close', { report: { locked: true, closed: [], skipped: [] } })
     const r = await run(['billing', 'close', '--subscription', 'kg33px', '--due-in', '14'])
     expect(r.exitCode).toBe(0)
     const b = cap.body as Record<string, unknown>
     expect(b.subscription_id).toBe('kg33px')
-    expect(typeof b.due_at).toBe('number'); expect(b.due_at as number).toBeGreaterThan(Date.now())
+    expect(b.due_date).toBe(new Date(Date.now() + 14 * 86_400_000).toISOString().slice(0, 10)); expect(b.due_at).toBeUndefined()
   })
   describe('subscriptions with a payment provider', () => {
     it('create passes --collection and points at checkout when the subscription waits for payment', async () => {
@@ -182,5 +182,27 @@ describe('dtab billing subscriptions: invoices', () => {
   it('refuses a pair it cannot read before sending anything', async () => {
     const r = await run(['billing', 'subscriptions', 'attach', 's1', 'inv_9'])
     expect(r.exitCode).not.toBe(0)
+  })
+})
+
+describe('dtab billing 1.5.0', () => {
+  const USAGE_1 = { id: 'u', subscription_id: 's', metric_code: 'calls', quantity: 1, period: 0, transaction_id: 't', occurred_at: 1784000000000, created_at: 1784000000000 }
+  it('usage record --occurred-at sends occurred_at: digits as a number, an instant as it is', async () => {
+    for (const [given, sent] of [['1784000000000', 1784000000000], ['2027-01-31T23:00:00Z', '2027-01-31T23:00:00Z']] as const) {
+      const cap = mocks.mockPostCapture('/usage', { usage: USAGE_1 })
+      const r = await run(['billing', 'usage', 'record', '--subscription', 's', '--metric', 'calls', '--quantity', '1', '--txn', 't', '--occurred-at', given])
+      expect(r.exitCode).toBe(0)
+      expect((cap.body as Record<string, unknown>).occurred_at).toBe(sent)
+    }
+  })
+  it('close shows the display number and what a refusal said', async () => {
+    mocks.mockPostCapture('/close', { report: {
+      locked: true,
+      closed: [{ subscription_short_id: 'aaa', period: 0, invoice_number: 7, display_number: 'BSF2027000000007', total_cents: 1, currency: 'USD', status: 'closed' }],
+      skipped: [{ subscription_short_id: 'bbb', period: 0, invoice_number: null, display_number: null, total_cents: 0, currency: 'USD', status: 'skipped', reason: 'date_before_series', message: 'series is at 2027-03-01' }],
+    } })
+    const r = await run(['billing', 'close'])
+    expect(r.exitCode).toBe(0)
+    expect(r.stdout).toContain('BSF2027000000007'); expect(r.stdout).toContain('bbb: series is at 2027-03-01')
   })
 })

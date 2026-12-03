@@ -66,6 +66,17 @@ function query(params: Record<string, string | number | boolean | undefined>): s
   return p.size ? `?${p}` : ''
 }
 
+export interface ListUsageOptions extends PageOptions {
+  subscription_id?: string
+  /** @deprecated Send `subscription_id`. */
+  subscriptionId?: string
+  /** One period only, by its start in epoch ms. */
+  period?: number
+  /** Only what occurred in this window, both ends included: epoch ms, an ISO instant, or a day `YYYY-MM-DD` (UTC). */
+  from?: number | string
+  to?: number | string
+}
+
 /** Typed HTTP client for billing-service (billing config: metrics + plans). */
 /**
  * Paths here are the service's own — `/plans`, not `/v1/plans`. A gateway
@@ -268,13 +279,13 @@ export class BillingClient {
   async recordUsage(input: RecordUsageInput): Promise<Usage> {
     return oldNamesOnUsage((await this.api<{ usage: Usage }>('POST', '/usage', newNamesOnUsage(input))).usage)
   }
-  async listUsage(opts: { subscription_id?: string; period?: number; /** @deprecated Send `subscription_id`. */ subscriptionId?: string } & PageOptions): Promise<Usage[]> {
+  async listUsage(opts: ListUsageOptions): Promise<Usage[]> {
     return (await this.listUsagePage(opts)).usage
   }
-  async listUsagePage(opts: { subscription_id?: string; period?: number; /** @deprecated Send `subscription_id`. */ subscriptionId?: string } & PageOptions): Promise<{ usage: Usage[]; next_offset?: number | null }> {
+  async listUsagePage(opts: ListUsageOptions): Promise<{ usage: Usage[]; next_offset?: number | null }> {
     const subscription = opts.subscription_id ?? opts.subscriptionId // deprecated spelling
     if (!subscription) throw new Error('listUsage needs subscription_id')
-    const r = await this.api<{ usage: Usage[]; next_offset?: number | null }>('GET', `/usage${query({ subscription, period: opts.period, limit: opts.limit, offset: opts.offset })}`)
+    const r = await this.api<{ usage: Usage[]; next_offset?: number | null }>('GET', `/usage${query({ subscription, period: opts.period, from: opts.from, to: opts.to, limit: opts.limit, offset: opts.offset })}`)
     return { ...r, usage: r.usage.map(oldNamesOnUsage) }
   }
   /** Preview what a subscription's period would bill (base + rated usage). No invoice. */

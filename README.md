@@ -71,15 +71,60 @@ under `/api`.
 | `GET` | `/refunds` | `billing.refund.read` — fees owed back (`?status=due\|settled`, paged) |
 | `POST` | `/refunds/:id/settle` | `billing.subscription.manage` — `{ note }`: it was paid back |
 | `GET` | `/subscriptions/:ref/rating` | `billing.read` — rate the period (`?period`): base + usage, no invoice |
-| `GET` | `/usage` | `billing.read` — list usage (`?subscription`, `?period`) |
-| `POST` | `/usage` | `billing.meter` — record a usage event (idempotent by `transaction_id`) |
-| `POST` | `/close` | `billing.close` — close due periods → invoices (`{subscription_id?, force?, as_of?, due_at?}`) |
+| `GET` | `/usage` | `billing.read` — list usage (`?subscription`, `?period`, `?from`, `?to`) |
+| `POST` | `/usage` | `billing.meter` — record a usage event (idempotent by `transaction_id`; `occurred_at?`) |
+| `POST` | `/close` | `billing.close` — close due periods → invoices (`{subscription_id?, force?, as_of?, due_date?}`) |
 
 Every field is **snake_case** (`short_id`, `customer_id`, `plan_id`, `base_amount_cents`, `metric_code`,
 `unit_amount_cents`, `current_period_end`, `transaction_id`, …). A request body that still uses the old camelCase names
 (`customerId`, `planId`, `baseAmountCents`, `metricCode`, `unitAmountCents`, `subscriptionId`, `transactionId`,
 `providerRef`, `planCode`, `currentPeriodStart`, `currentPeriodEnd`, `cancelAtPeriodEnd`, `endedReason`, `asOf`, `dueAt`)
 is read the way it was meant; answers are snake_case only. The contract is [`openapi.yaml`](./openapi.yaml).
+
+## Dates: invoices and usage (1.5.0)
+
+Workspace [ADR 0010](../../docs/adr/0010-document-dates-and-numbers.md). **Needs invoice-service ≥ 2.0.0.**
+
+**Invoices billing raises** carry a `document_date`, a UTC calendar day taken from what they are for:
+
+| Invoice | `document_date` |
+|---|---|
+| a period close | the period's last day (the day its last instant falls on) |
+| a fee in advance on its own invoice (the first, or one in a new currency) | the period's first day |
+| an immediate cancel | the cancel day (periods that had ended and were never closed first, each its last day) |
+
+Never after today: a period closed before it ended (`force`, or an `as_of` ahead of the clock) is dated today. A close
+takes `due_date`; one before an invoice's `document_date` skips that invoice (`due_before_document_date`).
+
+**A close never dates backwards.** invoice-service numbers a series in date order, so `POST /close` over the whole
+organization closes **every** period that has ended, oldest first across the subscriptions (a subscription can have
+several entries in the report; periods that have not ended get at most the one `force` / `as_of` asked for). With
+`subscription_id` it closes one period, that subscription's oldest; closing one subscription ahead of others that have
+older periods open can leave those refused, so close the organization.
+
+**`409 date_before_series`.** The series may already hold a later date: an invoice made by hand, a cancel, a first fee or a
+close of one subscription, dated after a period that is still open. That subscription's close is then skipped with the
+reason and invoice-service's message: nothing is invoiced, no close marker is written, it does not roll; the other
+subscriptions go on. Every later run asks once more and leaves one more unfinalized draft at invoice-service. billing
+cannot get past it by itself. For a plan billed in arrears: issue the invoice at invoice-service (dated as it allows),
+attach it to the period, and close again. Otherwise the series has to change at invoice-service (a new prefix). An
+immediate cancel answers the `409` and cancels nothing; a fee in a new currency refused this way is billed by that period's
+close. **So run the close soon after periods end, before other invoices of the same series are dated later.**
+
+**Usage** takes `occurred_at` (epoch ms, or an ISO instant with a zone; default now; at most 5 minutes ahead,
+`400 occurred_at_in_future`). It chooses the period, whenever the reading is sent:
+
+- the current period, or one after it when the current one has ended and is not closed yet;
+- `409 period_closed`: the period is closed (also by `force`, before it ended) or lies before the current one;
+- `400 occurred_before_start`; `409 subscription_ended` after the end of one set to cancel at period end;
+- provider-collected: anything since its current period began (billing does not know the provider's later periods).
+
+A repeated `transaction_id` answers the reading it made, whatever has closed since. `GET /usage` answers `occurred_at` and
+takes `from` / `to` (both included; epoch ms, ISO instant, or a day: its whole UTC day); the list stays newest recorded
+first. A reading from before 1.5.0 reads as its recorded time. A reading that arrives while its period's close is being
+invoiced can miss that invoice, as before.
+
+**No rollback** once 1.5.0 has written `occurred_at`.
 
 ## A subscription's invoices (1.3.0)
 
@@ -190,11 +235,9 @@ invoice-service's own rounding of quantity × price would not land on the cents 
 
 Stated by `src/__tests__/verify-behavior.test.ts`; none of this was changed in 1.2.0 and each point is open to its own decision.
 
-- **Back-dated closes.** A close walks each due active subscription and closes **one** period per run, then rolls the subscription forward **one month**
-  (`as_of` only moves "now" for the due-date check; it does not loop). A subscription whose period ended 100 days ago needs one run per period (3 runs), each its own
-  invoice. `force` on a period that has not ended invoices it without rolling (repeating it is skipped as `already_closed`); on a period that ended long ago it is the natural close.
-  Usage recorded today lands in the period the subscription is *in* (`current_period_start`), which can be long over, and is billed with that period. The invoice is issued
-  when the close runs: only `due_at` (if given) is sent, never an issue date or the period.
+- **Back-dated closes** (changed in 1.5.0, see [Dates](#dates-invoices-and-usage-150)). A close of one subscription closes **one** period per run and rolls it forward
+  **one month**; a close of the organization closes every period that has ended, each its own invoice (`as_of` ahead of the clock reaches only one that has not).
+  `force` on a period that has not ended invoices it without rolling (repeating it is skipped as `already_closed`); on a period that ended long ago it is the natural close.
 - **Products.** Since 1.4.0 a line carries `product_id` when its plan or charge has one; without one it is as before.
 - **VAT.** The plan's price goes to invoice-service **as is** (`50.00` is `unit_price_cents: 5000`): the draft body is `{ customer_id, currency, lines }`, with no tax field, rate or
   inclusive/exclusive flag, and the invoice's total equals its subtotal with no tax. In effect the price is the whole amount invoiced; whether it is VAT-inclusive is not said anywhere.
@@ -282,9 +325,10 @@ event's `actor` is `user:<id>`, `agent:<name>@<handle>`, `machine:<key>@<org>` o
 
 A subscription references a customer. On create (and on `GET /subscriptions?customer=`) the reference (id, short id or
 external id) is resolved against customers-service with `@baseworks/customers` (snake_case options). Closing a period
-raises its invoice at invoice-service with `@baseworks/invoice` (`customer_id`, `lines[].unit_price_cents`, `due_at`): a
-draft, then a finalize. Both calls **forward the request's realm token** and the organization it resolved: an API token never
-travels past this service. Needs `@baseworks/invoice` 0.3.0 / invoice-service 0.3.0 (snake_case).
+raises its invoice at invoice-service with `@baseworks/invoice` (`customer_id`, `lines[].unit_price_cents`, then
+`document_date` and `due_date`): a draft, then a finalize. Both calls **forward the request's realm token** and the
+organization it resolved: an API token never travels past this service. Needs `@baseworks/invoice` 2.0.0 /
+invoice-service 2.0.0.
 
 ## Env
 

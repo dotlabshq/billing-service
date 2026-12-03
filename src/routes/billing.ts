@@ -51,11 +51,15 @@ const RecordUsage = z.object({
   metric_code: z.string().min(1),
   quantity: z.number().nonnegative(),
   transaction_id: z.string().min(1),
+  // Epoch ms or an ISO instant; the store reads it (`bad_occurred_at`).
+  occurred_at: z.union([z.number(), z.string()]).optional(),
 })
 const CloseBody = z.object({
   subscription_id: z.string().min(1).optional(),
   force: z.boolean().optional(),
   as_of: z.number().int().optional(),
+  due_date: z.string().optional(),
+  // The old spelling (epoch ms, read as its UTC day); not together with due_date.
   due_at: z.number().int().optional(),
 })
 
@@ -178,8 +182,15 @@ export function billingRouter(store: Store, orgBaseUrl: string, customersBaseUrl
     const invoices = invoicesFor(org_id, token)
     return async (o) => {
       const draft = await invoices.create({ customer_id: o.customer_id, currency: o.currency, lines: o.lines, metadata: o.metadata })
-      const fin = await invoices.finalize(draft.id, o.due_at !== undefined ? { due_at: o.due_at } : {})
-      return { id: fin.id, number: fin.number }
+      const fin = await invoices.finalize(draft.id, { document_date: o.document_date, ...(o.due_date ? { due_date: o.due_date } : {}) })
+        .catch((e: unknown) => {
+          // Numbers and dates rise together at invoice-service: nothing billing can retry its way past.
+          if (e instanceof InvoiceError && e.code === 'date_before_series') {
+            throw new StoreError(409, 'date_before_series', `${e.message} (draft ${draft.id} is left unfinalized at invoice-service)`, { draft_invoice_id: draft.id })
+          }
+          throw e
+        })
+      return { id: fin.id, number: fin.number, display_number: fin.display_number ?? null }
     }
   }
   /** Who a cancel or a resume is by: someone who may manage subscriptions, or not. Cannot ask is not "yes" and not "no". */
@@ -258,6 +269,7 @@ export function billingRouter(store: Store, orgBaseUrl: string, customersBaseUrl
     const raise = invoicerFor(org_id, realmOf(c))
     // An immediate cancel invoices first: invoice-service failing leaves the subscription as it was, to be retried.
     const invoicer: Invoicer = (o) => raise(o).catch((e: unknown) => {
+      if (e instanceof StoreError) throw new StoreError(e.status, e.code, `Nothing was canceled: ${e.message}`, e.extra)
       throw new StoreError(502, 'invoice_failed', `The current period could not be invoiced, so nothing was canceled: ${(e as Error).message}`)
     })
     const caller = await callerOf(c)
@@ -316,7 +328,7 @@ export function billingRouter(store: Store, orgBaseUrl: string, customersBaseUrl
       expanded.push(...await Promise.all(answer.invoices.slice(i, i + 10).map(async (row) => {
         try {
           const inv = await invoices.get(row.invoice_id)
-          return { ...row, number: inv.number, number_text: inv.number_text, payment_status: inv.payment_status }
+          return { ...row, number: inv.number, number_text: inv.number_text, display_number: inv.display_number, payment_status: inv.payment_status }
         } catch {
           return { ...row, invoice_unavailable: true }
         }
@@ -344,7 +356,8 @@ export function billingRouter(store: Store, orgBaseUrl: string, customersBaseUrl
     if (!subscription_id) return c.json({ error: 'subscription_required', message: 'Missing ?subscription=<ref>' }, 400)
     const period = c.req.query('period')
     const page = pageQuery(c)
-    const of = { subscription_id, ...(period ? { period: Number(period) } : {}) }
+    const from = c.req.query('from'), to = c.req.query('to')
+    const of = { subscription_id, ...(period ? { period: Number(period) } : {}), ...(from !== undefined ? { from } : {}), ...(to !== undefined ? { to } : {}) }
     if (!isPaged(page)) return c.json({ usage: await store.listUsage(orgOf(c), of).catch(fail) })
     // One row more than asked only says there is another page.
     const limit = page.limit ?? 500, offset = page.offset ?? 0

@@ -190,6 +190,8 @@ export const UsageEvents = defineAggregate('usage', {
     quantity: z.number(),                // decimal-safe; count ignores it, sum/max use it
     period: z.number().int(),            // the subscription period start this belongs to
     transaction_id: z.string().min(1),    // caller idempotency key (unique per subscription)
+    // When it happened, epoch ms: it chose `period` (1.5.0). Absent on earlier events, which have only `at`.
+    occurred_at: z.number().int().optional(),
     at: z.number().int(),
   }),
 })

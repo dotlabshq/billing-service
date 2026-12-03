@@ -37,6 +37,7 @@ const Limits = z.record(z.string().regex(/^[a-z][a-z0-9_]{0,31}$/), z.number().i
   .refine((l) => Object.keys(l).length <= 32, { message: 'At most 32 limits' })
   .describe('Limits as data: { key: number } with free-form keys (lowercase letters, digits, underscore; start with a letter; at most 32 keys). A value is a non-negative integer, or null for unlimited. A key that is absent says nothing: the product decides. billing stores these and enforces nothing.')
 const included_usage_cents = z.number().int().min(0).optional().describe('Usage up to this amount (integer cents) a period is included in the fee: only what is above it is invoiced. It is shared pro rata by the charges with draws_on_included. Default 0.')
+const WHEN = z.union([z.number().int().nonnegative(), z.string().min(1)])
 const bill_base = z.enum(['arrears', 'advance']).optional().describe('When the base fee is invoiced: arrears (default, at the period close) or advance (the first fee when the subscription starts, then each next period\'s fee on the close invoice, with the ended period\'s usage).')
 const PLAN_PRODUCT = 'A catalog product id for the base fee\'s invoice line. Not checked against the catalog.'
 const Aggregation = z.enum(['count', 'sum', 'max']).describe('How readings of the metric combine over a period: count (the number of readings, quantity ignored), sum (their total) or max (the peak).')
@@ -124,16 +125,19 @@ export function billingTools(): McpTool<BillingMcpClients>[] {
       name: 'billing_list_usage',
       title: 'List recorded usage',
       description:
-        'Lists the usage readings recorded against a subscription, newest first: the metric, the quantity, the period it belongs to and the `transaction_id` it was recorded under. ' +
+        'Lists the usage readings recorded against a subscription, newest recorded first: the metric, the quantity, `occurred_at` (when it happened, epoch milliseconds), the period it belongs to and the `transaction_id` it was recorded under. ' +
+        '`from` / `to` keep what occurred in that window, both ends included. ' +
         `Give \`period\` (the period start, epoch milliseconds, as in the subscription's \`current_period_start\`) for one period only. Returns \`{ usage, next }\`. ${PAGED} Read only.`,
       input: z.object(withPaging(z, {
         subscription_id: REF,
         period: z.number().int().optional().describe('A period start in epoch milliseconds; omit for every period.'),
+        from: WHEN.optional().describe('Only what occurred from here: a day YYYY-MM-DD (UTC), an ISO instant with a zone, or epoch milliseconds.'),
+        to: WHEN.optional().describe('Only what occurred up to here, included; a day means the whole day.'),
       })),
       access: 'read',
       permission: 'billing.read',
-      run: async (ctx: { clients: BillingMcpClients }, a: { subscription_id: string; period?: number } & PageArgs) => {
-        const r = await ctx.clients.billing.listUsagePage({ subscription_id: a.subscription_id, ...(a.period !== undefined ? { period: a.period } : {}), ...pageOf(a) })
+      run: async (ctx: { clients: BillingMcpClients }, a: { subscription_id: string; period?: number; from?: number | string; to?: number | string } & PageArgs) => {
+        const r = await ctx.clients.billing.listUsagePage({ subscription_id: a.subscription_id, ...(a.period !== undefined ? { period: a.period } : {}), ...(a.from !== undefined ? { from: a.from } : {}), ...(a.to !== undefined ? { to: a.to } : {}), ...pageOf(a) })
         return { usage: r.usage, next: nextOf(r.next_offset) }
       },
     }),
@@ -143,7 +147,7 @@ export function billingTools(): McpTool<BillingMcpClients>[] {
       title: 'List a subscription\'s invoices',
       description:
         'Lists the invoices of one subscription, the newest period first: `period_start`, `period_end` (epoch milliseconds), `invoice_id`, `total_cents`, `currency` and `kind` (`close`: raised by a period close or a cancel; `fee`: the first fee of a plan billed in advance; `attached`: issued elsewhere and attached). ' +
-        `With \`expand: true\` each also has the invoice's \`number\`, \`number_text\` and \`payment_status\` from the invoicing service; a row it could not be asked about says \`invoice_unavailable\`. Money is integer cents. Returns \`{ invoices, next }\`. ${PAGED} Read only.`,
+        `With \`expand: true\` each also has the invoice's \`display_number\` (the number to show), \`number\`, \`number_text\` and \`payment_status\` from the invoicing service; a row it could not be asked about says \`invoice_unavailable\`. Money is integer cents. Returns \`{ invoices, next }\`. ${PAGED} Read only.`,
       input: z.object(withPaging(z, {
         ref: REF,
         expand: z.boolean().optional().describe('Also read each invoice\'s number and payment status.'),
@@ -310,16 +314,17 @@ export function billingTools(): McpTool<BillingMcpClients>[] {
       description:
         'Records one metered reading against a subscription and returns it. WRITES. `transaction_id` is your idempotency key, unique per subscription: sending the same one again changes nothing, so a retry is safe. ' +
         'The metric must exist (`unknown_metric`) and the subscription must not be canceled (`subscription_canceled`). The quantity is not negative and may be fractional; a `count` metric ignores it. ' +
-        'The reading lands in the subscription\'s current period and is billed at the next close.',
+        'The period is chosen by `occurred_at`, when the usage happened (default now), not by when it is sent: it is billed by that period\'s close. A period already closed takes nothing more (`period_closed`); an instant more than 5 minutes ahead is refused (`occurred_at_in_future`).',
       input: z.object({
         subscription_id: REF,
         metric_code: z.string().min(1).describe('The code of a metric that exists (see billing_list_metrics).'),
         quantity: z.number().nonnegative().describe('How much was used, e.g. 120 requests or 0.5 GB.'),
         transaction_id: z.string().min(1).describe('Your own unique id for this reading; makes a retry safe.'),
+        occurred_at: WHEN.optional().describe('When the usage happened: an ISO instant with a zone (2027-01-31T23:00:00Z) or epoch milliseconds. Omit for now.'),
       }),
       access: 'write',
       permission: 'billing.meter',
-      run: async (ctx: { clients: BillingMcpClients }, a: { subscription_id: string; metric_code: string; quantity: number; transaction_id: string }) => ({
+      run: async (ctx: { clients: BillingMcpClients }, a: { subscription_id: string; metric_code: string; quantity: number; transaction_id: string; occurred_at?: number | string }) => ({
         usage: await ctx.clients.billing.recordUsage(a),
       }),
     }),
@@ -452,15 +457,16 @@ export function billingTools(): McpTool<BillingMcpClients>[] {
       description:
         'Rates every subscription whose period has ended and raises and FINALIZES one invoice for each (invoice-service numbers it and it is owed). WRITES, and the invoices cannot be undone, only voided: ask the user to confirm first, and use billing_rate_subscription to show them what is due. ' +
         'It is safe to run twice: a period is closed once, a second run skips it (`already_closed`). A period with an attached invoice is closed without a new one (`invoice_attached`), unless a next period\'s advance fee is due. Subscriptions a payment provider collects are skipped. On a plan billed in advance the invoice also carries the next period\'s fee; a subscription set to cancel at period end is invoiced its last period and ended. ' +
-        'Give `subscription_id` for one subscription only; `force` closes the current period before it ends (invoice only, the period does not roll). `due_at` is the invoices\' due date in epoch milliseconds. Returns `report` with `closed` and `skipped` entries.',
+        'Give `subscription_id` for one subscription only; `force` closes the current period before it ends (invoice only, the period does not roll). `due_date` is the invoices\' due date. Each invoice is dated the last day of its period (never after today), and the run closes every ended period, oldest first, so one subscription can have several entries. An entry skipped with `date_before_series` was not closed: the invoice series already has a later date (`message` says which); do not retry, tell the user. Returns `report` with `closed` and `skipped` entries.',
       input: z.object({
         subscription_id: REF.optional().describe('One subscription; omit for every one that is due.'),
         force: z.boolean().optional().describe('Close the current period although it has not ended.'),
-        due_at: z.number().int().optional().describe('Due date of the invoices, epoch milliseconds.'),
+        due_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe('Due date of the invoices, YYYY-MM-DD; not before their document date.'),
+        due_at: z.number().int().optional().describe('Deprecated: send due_date. Epoch milliseconds, read as its UTC day; not together with due_date.'),
       }),
       access: 'write',
       permission: 'billing.close',
-      run: async (ctx: { clients: BillingMcpClients }, a: { subscription_id?: string; force?: boolean; due_at?: number }) => ({
+      run: async (ctx: { clients: BillingMcpClients }, a: { subscription_id?: string; force?: boolean; due_date?: string; due_at?: number }) => ({
         report: await ctx.clients.billing.closePeriods(a),
       }),
     }),

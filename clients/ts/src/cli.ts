@@ -1,4 +1,5 @@
 import { Command } from 'commander'
+import { addDays, todayUtc, parseDocumentDate } from '@baseworks/core'
 import { clr, kv, table, summary, success, warn, fatal, printOutput, outputOption } from '@baseworks/cli/display'
 import { fmtDate } from '@baseworks/cli/fmt'
 import type { ColDef } from '@baseworks/cli/display'
@@ -204,7 +205,7 @@ type SubRow = {
   billing_anchor_day?: number | null
   pending_plan_code?: string | null; pending_plan_at?: number | null
 }
-type SubInvoiceRow = { period_start: number; period_end: number; invoice_id: string; total_cents: number; currency: string; kind: string; number_text?: string | null; payment_status?: string; invoice_unavailable?: boolean }
+type SubInvoiceRow = { period_start: number; period_end: number; invoice_id: string; total_cents: number; currency: string; kind: string; number_text?: string | null; display_number?: string | null; payment_status?: string; invoice_unavailable?: boolean }
 function subscriptionsCommand(http: ApiClient, cli: string): Command {
   const list = async (opts: { output: string; status?: string; customer?: string }) => {
     const p = new URLSearchParams()
@@ -297,7 +298,8 @@ function subscriptionsCommand(http: ApiClient, cli: string): Command {
           { key: 'kind', label: 'KIND' },
           { key: 'total_cents', label: 'TOTAL', fmt: (v, r) => fmtMoney(v as number, (r as SubInvoiceRow).currency) },
           ...(o.expand ? [
-            { key: 'number_text', label: 'NUMBER', fmt: (v: unknown) => (v as string) ?? '—' },
+            // An invoice-service before 2.0 answers no display_number.
+            { key: 'display_number', label: 'NUMBER', fmt: (v: unknown, r: unknown) => (v as string) ?? (r as SubInvoiceRow).number_text ?? '—' },
             { key: 'payment_status', label: 'PAYMENT', fmt: (v: unknown, r: unknown) => ((r as SubInvoiceRow).invoice_unavailable ? 'unavailable' : (v as string) ?? '') },
           ] : []),
           { key: 'invoice_id', label: 'INVOICE ID' },
@@ -360,7 +362,7 @@ function refundsCommand(http: ApiClient): Command {
 }
 
 // ── usage (metering) ────────────────────────────────────────────────────────
-type UsageRow = { id: string; subscription_id: string; metric_code: string; quantity: number; period: number; transaction_id: string; created_at: number }
+type UsageRow = { id: string; subscription_id: string; metric_code: string; quantity: number; period: number; transaction_id: string; occurred_at?: number; created_at: number }
 type RatedLine = { metric_code: string; aggregation: string; quantity: number; unit_amount_cents: number; amount_cents: number; covered_cents?: number; overage_cents?: number }
 type PeriodRating = { subscription_id: string; plan_code: string; currency: string; period: number; period_start: number; period_end: number; base_amount_cents: number; lines: RatedLine[]; total_cents: number; covered_cents?: number; advance_fee_cents?: number; proration?: { days: number; of_days: number } | null }
 
@@ -371,26 +373,32 @@ function usageCommand(http: ApiClient, cli: string): Command {
     .requiredOption('--metric <code>', 'Metric code (must be defined)')
     .requiredOption('--quantity <n>', 'Metered quantity')
     .requiredOption('--txn <id>', 'Idempotency key — unique per subscription')
-    .action(async (o: { subscription: string; metric: string; quantity: string; txn: string }) => {
+    .option('--occurred-at <when>', 'When it happened: an ISO instant with a zone, or epoch ms (default now). It chooses the period')
+    .action(async (o: { subscription: string; metric: string; quantity: string; txn: string; occurredAt?: string }) => {
       const quantity = Number(o.quantity)
       if (!Number.isFinite(quantity) || quantity < 0) fatal(`--quantity must be a non-negative number, got '${o.quantity}'`)
-      const res = await http.post<{ usage: UsageRow }>('/usage', { subscription_id: o.subscription, metric_code: o.metric, quantity, transaction_id: o.txn }).catch(die)
+      const when = o.occurredAt === undefined ? {} : { occurred_at: /^\d+$/.test(o.occurredAt) ? Number(o.occurredAt) : o.occurredAt }
+      const res = await http.post<{ usage: UsageRow }>('/usage', { subscription_id: o.subscription, metric_code: o.metric, quantity, transaction_id: o.txn, ...when }).catch(die)
       success(`Usage recorded: ${res.usage.metric_code} ×${res.usage.quantity}`)
       kv([['txn', res.usage.transaction_id], ['metric', res.usage.metric_code], ['quantity', String(res.usage.quantity)]])
     }))
   cmd.addCommand(new Command('ls').description('List usage for a subscription').option(...outputOption())
     .requiredOption('--subscription <ref>', 'Subscription id / short_id')
     .option('--period <ms>', 'Period start (epoch ms) to filter')
-    .action(async (o: { subscription: string; period?: string; output: string }) => {
+    .option('--from <when>', 'Only what occurred from here: a day YYYY-MM-DD (UTC), an ISO instant or epoch ms')
+    .option('--to <when>', 'Only what occurred up to here (included)')
+    .action(async (o: { subscription: string; period?: string; from?: string; to?: string; output: string }) => {
       const q = new URLSearchParams({ subscription: o.subscription })
       if (o.period) q.set('period', o.period)
+      if (o.from) q.set('from', o.from)
+      if (o.to) q.set('to', o.to)
       const res = await http.get<{ usage: UsageRow[] }>(`/usage?${q.toString()}`).catch(die)
       printOutput(res.usage, o.output, (wide) => {
         table(res.usage, [
           { key: 'transaction_id', label: 'TXN' },
           { key: 'metric_code', label: 'METRIC' },
           { key: 'quantity', label: 'QTY' },
-          { key: 'created_at', label: 'AT', fmt: (v) => fmtDate(v as number) },
+          { key: 'occurred_at', label: 'OCCURRED', fmt: (v, r) => fmtDate((v as number) ?? (r as UsageRow).created_at) },
           { key: 'period', label: 'PERIOD', wide: true, fmt: (v) => fmtDate(v as number) },
           { key: 'id', label: 'FULL ID', wide: true },
         ] as ColDef<UsageRow>[], { wide, emptyHint: `No usage yet.  Run: ${cli} billing usage record --subscription <ref> --metric <code> --quantity <n> --txn <id>` })
@@ -425,7 +433,7 @@ function usageCommand(http: ApiClient, cli: string): Command {
 }
 
 // ── close (period-close cron) ─────────────────────────────────────────────────
-type CloseResult = { subscription_short_id: string; period: number; invoice_number: number | null; total_cents: number; currency: string; status: string; reason?: string }
+type CloseResult = { subscription_short_id: string; period: number; invoice_number: number | null; display_number?: string | null; total_cents: number; currency: string; status: string; reason?: string; message?: string }
 type CloseReport = { locked: boolean; closed: CloseResult[]; skipped: CloseResult[] }
 
 function closeCommand(http: ApiClient): Command {
@@ -433,15 +441,20 @@ function closeCommand(http: ApiClient): Command {
     .description('Close due subscription-periods → finalized invoices (idempotent, locked)')
     .option('--subscription <ref>', 'Close one subscription (default: all due active)')
     .option('--force', 'Close the current period even if it has not ended yet')
-    .option('--due-in <days>', 'Invoice due date, N days from now')
+    .option('--due-in <days>', 'Invoice due date, N days from today (UTC)')
+    .option('--due-date <day>', 'Invoice due date, YYYY-MM-DD')
     .option(...outputOption())
-    .action(async (o: { subscription?: string; force?: boolean; dueIn?: string; output: string }) => {
+    .action(async (o: { subscription?: string; force?: boolean; dueIn?: string; dueDate?: string; output: string }) => {
       const body: Record<string, unknown> = {}
       if (o.subscription) body['subscription_id'] = o.subscription
       if (o.force) body['force'] = true
+      if (o.dueIn && o.dueDate) fatal('Give --due-in or --due-date, not both')
       if (o.dueIn) {
         const days = Number(o.dueIn); if (!Number.isInteger(days) || days < 0) fatal(`--due-in must be a non-negative integer, got '${o.dueIn}'`)
-        body['due_at'] = Date.now() + days * 86_400_000
+        body['due_date'] = addDays(todayUtc(), days)
+      }
+      if (o.dueDate) {
+        try { body['due_date'] = parseDocumentDate(o.dueDate) } catch (e) { die(e) }
       }
       const res = await http.post<{ report: CloseReport }>('/close', body).catch(die)
       const rep = res.report
@@ -450,11 +463,12 @@ function closeCommand(http: ApiClient): Command {
         table(rows, [
           { key: 'subscription_short_id', label: 'SUB' },
           { key: 'status', label: 'STATUS' },
-          { key: 'invoice_number', label: 'INVOICE', fmt: (v) => (v == null ? '—' : `#${v}`) },
+          { key: 'invoice_number', label: 'INVOICE', fmt: (v, r) => (r as CloseResult).display_number ?? (v == null ? '—' : `#${v}`) },
           { key: 'total_cents', label: 'TOTAL', fmt: (v, r) => fmtMoney(v as number, (r as CloseResult).currency) },
           { key: 'reason', label: 'NOTE', fmt: (v) => (v as string) ?? '' },
           { key: 'period', label: 'PERIOD', wide: true, fmt: (v) => fmtDate(v as number) },
         ] as ColDef<CloseResult>[], { emptyHint: 'No subscriptions to close.' })
+        for (const r of rows) if (r.message) console.log(`  ${r.subscription_short_id}: ${r.message}`)
         summary(`${rep.closed.length} closed, ${rep.skipped.length} skipped${rep.locked ? '' : `  ${clr.dim}(no lock)${clr.reset}`}`)
       }, 'subscription_short_id')
     })

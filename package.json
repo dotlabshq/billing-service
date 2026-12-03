@@ -1,6 +1,6 @@
 {
   "name": "@dotlabshq/billing-service",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "private": true,
   "type": "module",
   "main": "./dist/index.js",
@@ -14,10 +14,10 @@
   "dependencies": {
     "@baseworks/auth": "workspace:*",
     "@baseworks/billing": "workspace:*",
-    "@baseworks/core": "workspace:*",
+    "@baseworks/core": "workspace:^0.6.0",
     "@baseworks/customers": "workspace:*",
     "@baseworks/foldbase": "workspace:*",
-    "@baseworks/invoice": "workspace:*",
+    "@baseworks/invoice": "workspace:^2.0.0",
     "@baseworks/org": "workspace:*",
     "@baseworks/sdk": "workspace:*",
     "ioredis": "5.10.1"

@@ -180,3 +180,17 @@ describe('the source is snake_case', () => {
     }
   })
 })
+
+describe('1.5.0', () => {
+  it('recordUsage sends occurred_at; listUsage sends from / to', async () => {
+    const seen: Array<{ url: string; body: unknown }> = []
+    const client = createBillingClient({ base_url: 'http://x.test', org_id: 'o', fetch: (async (url: RequestInfo | URL, init?: RequestInit) => {
+      seen.push({ url: String(url), body: init?.body ? JSON.parse(String(init.body)) : null })
+      return new Response(JSON.stringify(init?.method === 'POST' ? { usage: {} } : { usage: [] }), { headers: { 'content-type': 'application/json' } })
+    }) as typeof fetch })
+    await client.recordUsage({ subscription_id: 's', metric_code: 'm', quantity: 1, transaction_id: 't', occurred_at: '2027-01-01T00:00:00Z' })
+    await client.listUsage({ subscription_id: 's', from: '2027-01-01', to: 5 })
+    expect(seen[0]!.body).toMatchObject({ occurred_at: '2027-01-01T00:00:00Z' })
+    expect(seen[1]!.url).toBe('http://x.test/usage?subscription=s&from=2027-01-01&to=5')
+  })
+})

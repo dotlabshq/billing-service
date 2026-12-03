@@ -114,6 +114,7 @@ export const readUsage = defineProjection('usage', UsageEvents, (on) => ({
     quantity: e.quantity,
     period: e.period,
     transaction_id: e.transaction_id,
+    occurred_at: e.occurred_at!,
     created_at: e.at,
   })),
 }))

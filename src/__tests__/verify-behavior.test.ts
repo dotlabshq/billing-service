@@ -67,11 +67,12 @@ describe('A. back-dated period closes', () => {
     expect((await sub(s.id)).current_period_end).toBeGreaterThan(Date.now())
   })
 
-  it('a close for every subscription (no subscription_id) behaves the same: one period each', async () => {
+  it('a close for every subscription (no subscription_id) closes every period that has ended, oldest first (1.5.0)', async () => {
     const s = await backDated(100)
     const r = await json(await app.post('/api/close', {}))
-    expect(r.report.closed.map((c: any) => c.subscription_id)).toEqual([s.id])
-    expect((await sub(s.id)).current_period_start).toBe(s.end)
+    expect(r.report.closed.length).toBeGreaterThanOrEqual(3)
+    expect(new Set(r.report.closed.map((c: any) => c.subscription_id))).toEqual(new Set([s.id]))
+    expect((await sub(s.id)).current_period_end).toBeGreaterThan(Date.now())
   })
 
   it('`as_of` only moves "now" for the due check; it does not loop either', async () => {
@@ -82,10 +83,10 @@ describe('A. back-dated period closes', () => {
     expect((await sub(s.id)).current_period_start).toBe(s.end) // one month, not to `far`
   })
 
-  it('usage recorded today lands in the period the subscription is in, which can have ended long ago; it is billed with that period', async () => {
+  it('usage that happened in a period that ended and was never closed is filed there and billed with it', async () => {
     const s = await backDated(100)
-    const u = (await json(await app.post('/api/usage', { subscription_id: s.id, metric_code: 'calls', quantity: 10, transaction_id: 't1' }))).usage
-    expect(u.period).toBe(s.start) // 100 days ago, not "now"
+    const u = (await json(await app.post('/api/usage', { subscription_id: s.id, metric_code: 'calls', quantity: 10, transaction_id: 't1', occurred_at: s.start + DAY }))).usage
+    expect(u.period).toBe(s.start) // when it happened, not when it was sent
     const r = await json(await app.post('/api/close', { subscription_id: s.id }))
     expect(r.report.closed[0]).toMatchObject({ period: s.start, total_cents: 5020 })
     // the next run closes the following period, which has none of it
@@ -116,11 +117,10 @@ describe('A. back-dated period closes', () => {
     expect((await sub(s.id)).current_period_start).toBe(s.end)
   })
 
-  it('the invoice is issued when the close runs: only `due_at` (when given) is sent, never an issue date or the period', async () => {
+  it('the invoice is dated its period\'s last day, never the day the close runs (1.5.0)', async () => {
     const s = await backDated(100)
     await app.post('/api/close', { subscription_id: s.id })
-    await app.post('/api/close', { subscription_id: s.id, due_at: 12345 })
-    expect(finalizesSent).toEqual([{}, { due_at: 12345 }])
+    expect(finalizesSent).toEqual([{ document_date: new Date(s.end - 1).toISOString().slice(0, 10) }])
     expect(invoicesRaised.every((b) => !('issued_at' in b) && !('period' in b))).toBe(true)
   })
 })
@@ -128,7 +128,7 @@ describe('A. back-dated period closes', () => {
 describe('B. catalog product references on subscription invoice lines (1.3.0)', () => {
   it('a plan and a charge that name no product send lines without one', async () => {
     const s = await backDated(40)
-    await app.post('/api/usage', { subscription_id: s.id, metric_code: 'calls', quantity: 10, transaction_id: 't' })
+    await app.post('/api/usage', { subscription_id: s.id, metric_code: 'calls', quantity: 10, transaction_id: 't', occurred_at: s.start + DAY })
     await app.post('/api/close', { subscription_id: s.id })
     const lines = invoicesRaised[0]!.lines as Array<Record<string, unknown>>
     expect(lines.length).toBe(2)
@@ -149,7 +149,7 @@ describe('C. VAT on a subscription invoice', () => {
     expect(JSON.stringify(body)).not.toMatch(/tax|vat|inclusive|exclusive|rate/i)
     // 50.00 base fee goes out as 5000 cents, unchanged
     expect(body.lines).toEqual([{ description: 'std base fee', quantity: 1, unit_price_cents: 5000 }])
-    expect(finalizesSent).toEqual([{}])
+    expect(finalizesSent).toEqual([{ document_date: new Date(s.end - 1).toISOString().slice(0, 10) }])
   })
 
   it('a plan has no tax field to set either: one named in the body is not stored', async () => {

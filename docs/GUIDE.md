@@ -174,6 +174,9 @@ dtab billing usage ls --subscription <sub-ref>
 Guards: `400 unknown_metric`, `404 subscription_not_found`, and you cannot meter a
 canceled subscription (`409 subscription_canceled`).
 
+**When it happened (1.5.0).** `--occurred-at 2027-01-31T23:50:00Z` (default now) chooses the period, however late the
+reading is sent. A closed period refuses it (`409 period_closed`). `usage ls --from 2027-01-01 --to 2027-01-31` filters by it.
+
 ---
 
 ## 5. Rating preview — what would this period bill?
@@ -212,7 +215,7 @@ dtab billing close
 # force-close one subscription's current period right now (e.g. to test):
 dtab billing close --subscription <sub-ref> --force
 
-# set an invoice due date 14 days out:
+# set an invoice due date 14 days out (or --due-date 2027-02-14):
 dtab billing close --subscription <sub-ref> --force --due-in 14
 ```
 
@@ -233,6 +236,10 @@ dtab billing close --subscription <sub-ref> --force --due-in 14
 
 So a cron that fires `dtab billing close` hourly or daily is completely safe: it bills
 each period once, when it comes due, and does nothing the rest of the time.
+
+**Dates (1.5.0).** An invoice is dated its period's last day, and a run closes every ended period oldest first. An entry
+skipped with `date_before_series` means the invoice series already has a later date: run the close soon after periods
+end, and see the [README](../README.md#dates-invoices-and-usage-150) for what to do.
 
 ---
 

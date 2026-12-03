@@ -151,7 +151,8 @@ describe('the service carries on from old-shaped streams', () => {
 
   it('meters, rates and closes an old-shaped subscription on an old-shaped plan', async () => {
     const { sub, start } = await oldWorld()
-    expect((await app.post('/usage', { subscription_id: sub, metric_code: 'api_calls', quantity: 100, transaction_id: 't1' })).status).toBe(201)
+    // the period ended ten days ago and was never closed: usage that happened in it is still filed there
+    expect((await app.post('/usage', { subscription_id: sub, metric_code: 'api_calls', quantity: 100, transaction_id: 't1', occurred_at: start + 86_400_000 })).status).toBe(201)
     const { rating } = await json(await app.get(`/subscriptions/${sub}/rating`))
     expect(rating).toMatchObject({ subscription_id: sub, plan_code: 'std', base_amount_cents: 5000, total_cents: 5200, lines: [{ metric_code: 'api_calls', quantity: 100, unit_amount_cents: 2, amount_cents: 200 }] })
     const closed = await json(await app.post('/close', { subscription_id: sub }))
@@ -237,7 +238,7 @@ describe('the wire is snake_case', () => {
     expect((await app.patch(`/api/plans/${p.id}`, { baseAmountCents: 100 })).status).toBe(200)
     expect((await json(await app.get(`/api/plans/${p.id}`))).plan.base_amount_cents).toBe(100)
     expect((await app.post(`/api/subscriptions/${s.id}/plan`, { planId: p.id })).status).toBe(200)
-    const closed = await app.post('/api/close', { subscriptionId: s.id, asOf: s.current_period_end + 1, dueAt: 9 })
+    const closed = await app.post('/api/close', { subscriptionId: s.id, asOf: s.current_period_end + 1, dueAt: s.current_period_end })
     expect((await json(closed)).report.closed).toHaveLength(1)
   })
 
