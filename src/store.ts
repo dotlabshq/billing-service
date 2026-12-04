@@ -77,11 +77,11 @@ export type Invoicer = (o: {
   currency: string
   lines: InvoiceLine[]
   /** Which subscription and period it is for: generic metadata, so the invoice can be traced from its own side. */
-  metadata: { billing_subscription_id: string; billing_period_start: number }
-  /** The invoice's business date (workspace ADR 0010): from the period it is for, never from when it is raised. */
+  metadata: { billing_subscription_id: string; billing_period_start: number; billing_period_end: number }
+  /** The day the invoice belongs to (workspace ADR 0010 D8): from the period it is for. The series may move it later. */
   document_date: DocumentDate
   due_date?: DocumentDate
-}) => Promise<{ id: string; number: number | null; display_number: string | null }>
+}) => Promise<{ id: string; number: number | null; display_number: string | null; date_shifted_from?: DocumentDate }>
 
 export interface AttachInput { invoice_id: string; period_start: number | string }
 export interface PageInput { limit?: number | undefined; offset?: number | undefined }
@@ -95,7 +95,7 @@ function datedOn(ms: number): DocumentDate {
   const day = documentDateFromMs(ms), today = todayUtc()
   return compareDocumentDate(day, today) > 0 ? today : day
 }
-/** A period's invoice is dated its last day: the day the last instant of `[start, end)` falls on. */
+/** A period's invoice belongs to its last day: the day the last instant of `[start, end)` falls on. */
 const lastDayOf = (end: number): DocumentDate => datedOn(end - 1)
 /** A refusal to raise one invoice that leaves the others of a close run to be raised. */
 const REFUSALS: readonly string[] = ['date_before_series', 'due_before_document_date']
@@ -596,18 +596,19 @@ export function createStore(fb: FoldBase, policy: CancelPolicy = DEFAULT_POLICY)
     return { subscription: (await getSubscription(org_id, id))!, ...(warning ? { warning } : {}) }
   }
   /** A period's advance fee on an invoice of its own, with its marker: a first fee, or one in a new currency. */
-  async function invoiceFee(org_id: string, sub: SubscriptionRow, plan: Plan, period: { start: number; end: number; part: { days: number; of_days: number } | null; due_date?: DocumentDate | undefined }, audit: Audit, invoicer: Invoicer): Promise<void> {
+  async function invoiceFee(org_id: string, sub: SubscriptionRow, plan: Plan, period: { start: number; end: number; part: { days: number; of_days: number } | null; due_date?: DocumentDate | undefined }, audit: Audit, invoicer: Invoicer): Promise<DocumentDate | undefined> {
     const { start, end, part } = period
     const cents = prorate(plan.base_amount_cents, part)
-    if (cents <= 0) return
-    // A fee in advance is dated its period's first day.
+    if (cents <= 0) return undefined
+    // A fee in advance belongs to its period's first day.
     const inv = await raise(invoicer, {
       customer_id: sub.customer_id, currency: plan.currency, lines: [advanceLine(plan, cents, start, end, part)],
-      metadata: { billing_subscription_id: sub.id, billing_period_start: start },
+      metadata: { billing_subscription_id: sub.id, billing_period_start: start, billing_period_end: end },
       document_date: datedOn(start),
     }, period.due_date)
     const { fees } = scoped(org_id)
     await fees.emit(periodStreamId('fee', sub.id, start), 0, 'FeeInvoiced', { subscription_id: sub.id, period: start, period_end: end, invoice_id: inv.id, total_cents: cents, currency: plan.currency, at: Date.now() }, audit)
+    return inv.date_shifted_from
   }
   /** Raise one invoice, refusing a due date before its document date before anything is drafted. */
   function raise(invoicer: Invoicer, o: Parameters<Invoicer>[0], due_date: DocumentDate | undefined): ReturnType<Invoicer> {
@@ -1108,14 +1109,15 @@ export function createStore(fb: FoldBase, policy: CancelPolicy = DEFAULT_POLICY)
     let invoice_id = ''
     let invoice_number: number | null = null
     let display_number: string | null = null
+    let date_shifted_from: DocumentDate | undefined
     if (r.total_cents > 0) {
       // A refusal throws here, before the marker: the period stays open, whole.
       const inv = await raise(invoicer, {
         customer_id: sub.customer_id, currency: r.currency, lines: invoiceLines(sub, plan, r),
-        metadata: { billing_subscription_id: sub.id, billing_period_start: r.period },
+        metadata: { billing_subscription_id: sub.id, billing_period_start: r.period, billing_period_end: o.period_end },
         document_date: o.document_date,
       }, o.due_date)
-      invoice_id = inv.id; invoice_number = inv.number; display_number = inv.display_number
+      invoice_id = inv.id; invoice_number = inv.number; display_number = inv.display_number; date_shifted_from = inv.date_shifted_from
     }
     const { closes } = scoped(org_id)
     let raced = false
@@ -1131,7 +1133,7 @@ export function createStore(fb: FoldBase, policy: CancelPolicy = DEFAULT_POLICY)
       if (!(e instanceof FoldBaseError && e.status === 409)) throw e
       raced = true
     }
-    return { invoice_id: invoice_id || null, invoice_number, display_number, raced }
+    return { invoice_id: invoice_id || null, invoice_number, display_number, date_shifted_from, raced }
   }
   /**
    * Move a subscription whose current period has ended on: to its end if it asked for that, else to the next period, on
@@ -1178,7 +1180,7 @@ export function createStore(fb: FoldBase, policy: CancelPolicy = DEFAULT_POLICY)
     }
     if (await closed(sub)) return
     const r = await computePeriod(org_id, sub, plan, sub.current_period_start, { until: now, waive_fee: o.waive_fee })
-    // Dated the day it is canceled.
+    // It belongs to the day it is canceled.
     await invoicePeriod(org_id, sub, plan, r, { period_end: Math.max(sub.current_period_start, now), document_date: datedOn(now) }, audit, invoicer)
   }
   /** The plan whose advance fee the next period needs on an invoice of its own: another currency, so not on the close. */
@@ -1208,22 +1210,22 @@ export function createStore(fb: FoldBase, policy: CancelPolicy = DEFAULT_POLICY)
     return resultOf(sub, {
       invoice_id: done.invoice_id, invoice_number: done.invoice_number, display_number: done.display_number,
       total_cents: r.total_cents, currency: r.currency,
+      ...(done.date_shifted_from ? { date_shifted_from: done.date_shifted_from } : {}),
       ...(done.raced ? { status: 'skipped', reason: 'already_closed' } : { status: 'closed', ...(attached ? { reason: 'invoice_attached' } : {}) }),
     })
   }
-  /** One invoice a close run may still raise, and the date it would carry. */
-  interface Step { kind: 'close' | 'fee'; sub: SubscriptionRow; document_date: DocumentDate }
+  /** One invoice a close run may still raise, and the day it belongs to. A fee's step knows its close's result. */
+  interface Step { kind: 'close' | 'fee'; sub: SubscriptionRow; document_date: DocumentDate; closed?: CloseResult }
   const closeStep = (sub: SubscriptionRow): Step => ({ kind: 'close', sub, document_date: lastDayOf(sub.current_period_end) })
   const oldestFirst = (a: Step, b: Step): number =>
     compareDocumentDate(a.document_date, b.document_date) || a.sub.current_period_end - b.sub.current_period_end || (a.sub.id < b.sub.id ? -1 : 1)
   /**
    * Walk due active subscriptions and close each period. Idempotent + resumable.
    *
-   * invoice-service refuses a finalize dated before the series' latest numbered invoice, so a run raises what it raises
-   * oldest first across all the subscriptions, a fee in a new currency (dated the next period's first day) in its own
-   * turn. A run over the whole organization therefore closes every period that has ended: stopping at one per
-   * subscription would date one's newer period ahead of another's older one, which could then never be closed. A run for
-   * one named subscription closes one period, its oldest, and so moves the series no further than it has to.
+   * An invoice that belongs before the series' latest one is dated that day instead (D8), so a run raises what it raises
+   * oldest first across all the subscriptions, a fee in a new currency (it belongs to the next period's first day) in its
+   * own turn: no invoice is moved later because of this run's own order. A run over the whole organization therefore
+   * closes every period that has ended; a run for one named subscription closes one period, its oldest.
    * A refusal stops that subscription alone, in the report.
    */
   async function closePeriods(org_id: string, opts: ClosePeriodsInput, audit: Audit, invoicer: Invoicer): Promise<{ closed: CloseResult[]; skipped: CloseResult[] }> {
@@ -1258,10 +1260,11 @@ export function createStore(fb: FoldBase, policy: CancelPolicy = DEFAULT_POLICY)
       if (next.current_period_end <= Math.min(as_of, now)) steps.push(closeStep(next))
     }
     while (steps.length) {
-      const { kind, sub } = steps.sort(oldestFirst).shift()!
+      const { kind, sub, closed: result } = steps.sort(oldestFirst).shift()!
       if (kind === 'close') {
+        let r: CloseResult
         try {
-          const r = await closeOne(org_id, sub, due_date, audit, invoicer)
+          r = await closeOne(org_id, sub, due_date, audit, invoicer)
           ;(r.status === 'closed' ? closed : skipped).push(r)
         } catch (e) {
           const refused = refusalOf(e)
@@ -1275,24 +1278,23 @@ export function createStore(fb: FoldBase, policy: CancelPolicy = DEFAULT_POLICY)
         // no double month-jump). A naturally-due period (end ≤ now) still rolls, and the
         // resumable-crash case (marker committed, roll didn't) re-rolls on the next run.
         if (!(sub.current_period_end <= as_of && statusOf(sub) === 'active')) continue
-        if (await newCurrencyFeeDue(org_id, sub)) steps.push({ kind: 'fee', sub, document_date: datedOn(sub.current_period_end) })
+        if (await newCurrencyFeeDue(org_id, sub)) steps.push({ kind: 'fee', sub, document_date: datedOn(sub.current_period_end), closed: r })
         else await moveOn(sub)
       } else {
         const next = await newCurrencyFeeDue(org_id, sub)
         const start = sub.current_period_end
         try {
-          if (next) await invoiceFee(org_id, sub, next, { start, end: periodEndFrom(sub, start), part: null, due_date }, audit, invoicer)
+          const from = next ? await invoiceFee(org_id, sub, next, { start, end: periodEndFrom(sub, start), part: null, due_date }, audit, invoicer) : undefined
+          if (from) result!.fee_date_shifted_from = from
         } catch (e) {
           const refused = refusalOf(e)
           if (!refused) throw e
-          // A date the series has passed stays passed: the subscription moves on, and that period's own close bills the
-          // fee (as when a first fee fails). A due date can be sent again, so then it waits.
-          const late = refused.code === 'date_before_series'
+          // No marker and no roll: the next run finds the period closed and raises the fee.
           skipped.push(resultOf(sub, {
             period: start, currency: next!.currency, status: 'skipped', reason: refused.code,
-            message: `The fee in advance of the next period was not invoiced${late ? '; the close of that period bills it' : ''}: ${refused.message}`,
+            message: `The fee in advance of the next period was not invoiced: ${refused.message}`,
           }))
-          if (!late) continue
+          continue
         }
         await moveOn(sub)
       }

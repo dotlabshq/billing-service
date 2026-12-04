@@ -74,6 +74,8 @@ export const invoiceService = {
   book: new Map<string, FakeInvoice>(),
   /** The document date of the series' latest numbered invoice: as at invoice-service, nothing is finalized before it. */
   latest_date: null as string | null,
+  /** Run on every finalize before it is judged: how a test lets another invoice get in between. */
+  racing: null as (() => void) | null,
 }
 
 /** The body of every finalize call while a test ran. */
@@ -116,6 +118,7 @@ export function fakeOrgService(
   invoiceService.numbering = null
   invoiceService.book.clear()
   invoiceService.latest_date = null
+  invoiceService.racing = null
   const realFetch = globalThis.fetch
   const answer = (body: unknown, status = 200) =>
     new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
@@ -131,6 +134,11 @@ export function fakeOrgService(
         const held = invoiceService.book.get(decodeURIComponent(url.split('/invoices/')[1] ?? ''))
         return held ? answer({ invoice: held }) : answer({ error: 'not_found' }, 404)
       }
+      if (init?.method === 'PATCH') {
+        const patched = invoicesRaised[invoicesRaised.length - 1]!
+        patched.metadata = (JSON.parse(String(init.body)) as { metadata: Record<string, unknown> }).metadata
+        return answer({ invoice: { id: `inv_${invoicesRaised.length}`, status: 'draft' } })
+      }
       // Raising an invoice is two calls: draft it, then finalize it. Only the
       // draft is a new invoice; counting both would make one close look like two.
       if (/\/invoices\/[^/]+\/finalize$/.test(url)) {
@@ -138,8 +146,12 @@ export function fakeOrgService(
         finalizesSent.push(sent)
         const n = invoicesRaised.length
         const dated = String(sent['document_date'])
+        invoiceService.racing?.()
         if (invoiceService.latest_date && dated < invoiceService.latest_date) {
-          return answer({ error: 'date_before_series', message: `Invoice 1 is already numbered and dated ${invoiceService.latest_date}: an invoice of the same series cannot be dated ${dated}` }, 409)
+          return answer({
+            error: 'date_before_series', message: `Invoice 1 is already numbered and dated ${invoiceService.latest_date}: an invoice of the same series cannot be dated ${dated}`,
+            latest_invoice_id: 'inv_other', latest_number_text: '1', latest_document_date: invoiceService.latest_date,
+          }, 409)
         }
         invoiceService.latest_date = dated
         return answer({ invoice: { id: `inv_${n}`, short_id: `sh${n}`, number: n, number_text: String(n), display_number: String(n), status: 'finalized' } })

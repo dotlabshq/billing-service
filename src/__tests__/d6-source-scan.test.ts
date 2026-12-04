@@ -35,6 +35,7 @@ const ALLOWED: Array<{ file: string; line: RegExp; reason: string }> = [
   { file: 'src/store.ts', line: /row\.current_period_end <= Date\.now\(\)/, reason: 'subscription clock: a cancel at period end cannot be undone once the period has ended' },
   // ── today, the latest day a document may carry ──
   { file: 'src/store.ts', line: /const day = documentDateFromMs\(ms\), today = todayUtc\(\)/, reason: 'clamp only: an invoice raised before its period ended cannot be dated in the future' },
+  { file: 'src/lib/invoicer.ts', line: /compareDocumentDate\(latest, todayUtc\(\)\) > 0/, reason: 'bound only: a series date after today (from before invoice 2.0) is not taken over' },
   { file: 'clients/ts/src/cli.ts', line: /addDays\(todayUtc\(\), days\)/, reason: '`--due-in N`: a due date the caller asks for, counted from today' },
 ]
 

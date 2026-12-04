@@ -8,6 +8,7 @@ import { createInvoiceClient, InvoiceError } from '@baseworks/invoice'
 import { auditOf, requireAuth } from '../lib/auth.js'
 import { acquireLock } from '../lib/lock.js'
 import { may, permit, type OrgAccess } from '../lib/org.js'
+import { invoiceRaiser } from '../lib/invoicer.js'
 import { StoreError, pageOfList, type Store, type Invoicer, type FoundInvoice, type PageInput } from '../store.js'
 
 const Agg = z.enum(['count', 'sum', 'max'])
@@ -178,21 +179,7 @@ export function billingRouter(store: Store, orgBaseUrl: string, customersBaseUrl
     }
   }
   /** Raise and finalize one invoice, as the caller. */
-  const invoicerFor = (org_id: string, token: string): Invoicer => {
-    const invoices = invoicesFor(org_id, token)
-    return async (o) => {
-      const draft = await invoices.create({ customer_id: o.customer_id, currency: o.currency, lines: o.lines, metadata: o.metadata })
-      const fin = await invoices.finalize(draft.id, { document_date: o.document_date, ...(o.due_date ? { due_date: o.due_date } : {}) })
-        .catch((e: unknown) => {
-          // Numbers and dates rise together at invoice-service: nothing billing can retry its way past.
-          if (e instanceof InvoiceError && e.code === 'date_before_series') {
-            throw new StoreError(409, 'date_before_series', `${e.message} (draft ${draft.id} is left unfinalized at invoice-service)`, { draft_invoice_id: draft.id })
-          }
-          throw e
-        })
-      return { id: fin.id, number: fin.number, display_number: fin.display_number ?? null }
-    }
-  }
+  const invoicerFor = (org_id: string, token: string): Invoicer => invoiceRaiser(invoiceBaseUrl, token, org_id)
   /** Who a cancel or a resume is by: someone who may manage subscriptions, or not. Cannot ask is not "yes" and not "no". */
   const callerOf = async (c: Parameters<typeof may>[1]) => ({
     admin: await may(org, c, 'billing.subscription.manage').catch((e: unknown) => { throw new StoreError(502, 'authz_unavailable', (e as Error).message) }),

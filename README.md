@@ -85,31 +85,36 @@ is read the way it was meant; answers are snake_case only. The contract is [`ope
 
 Workspace [ADR 0010](../../docs/adr/0010-document-dates-and-numbers.md). **Needs invoice-service ≥ 2.0.0.**
 
-**Invoices billing raises** carry a `document_date`, a UTC calendar day taken from what they are for:
+**Invoices billing raises** carry a `document_date`, a UTC calendar day: the **later** of the day the invoice belongs to
+and the latest `document_date` in its series (ADR 0010 D8; invoice-service numbers a series in date order).
 
-| Invoice | `document_date` |
+| Invoice | belongs to |
 |---|---|
 | a period close | the period's last day (the day its last instant falls on) |
 | a fee in advance on its own invoice (the first, or one in a new currency) | the period's first day |
 | an immediate cancel | the cancel day (periods that had ended and were never closed first, each its last day) |
 
-Never after today: a period closed before it ended (`force`, or an `as_of` ahead of the clock) is dated today. A close
-takes `due_date`; one before an invoice's `document_date` skips that invoice (`due_before_document_date`).
+Never after today: a period closed before it ended (`force`, or an `as_of` ahead of the clock) belongs to today.
 
-**A close never dates backwards.** invoice-service numbers a series in date order, so `POST /close` over the whole
-organization closes **every** period that has ended, oldest first across the subscriptions (a subscription can have
-several entries in the report; periods that have not ended get at most the one `force` / `as_of` asked for). With
-`subscription_id` it closes one period, that subscription's oldest; closing one subscription ahead of others that have
-older periods open can leave those refused, so close the organization.
+**When the series is already later** (an invoice made by hand, a cancel, a first fee), billing finalizes with the day it
+belongs to, reads `latest_document_date` from invoice-service's `409 date_before_series`, and finalizes the same draft
+with that, so a period is not left unclosable. The invoice says so: `metadata.date_shifted_from` (the day it belonged
+to), beside `billing_period_start` / `billing_period_end`, which stay the service period. The close entry has
+`date_shifted_from`, or `fee_date_shifted_from` when it was the next period's fee on an invoice of its own. "The series"
+is invoice-service's: with a **yearly** series a December period closed after a 2 January invoice stays on 31 December in
+December's year; with one series across years it is dated 2 January and numbered in the new year.
 
-**`409 date_before_series`.** The series may already hold a later date: an invoice made by hand, a cancel, a first fee or a
-close of one subscription, dated after a period that is still open. That subscription's close is then skipped with the
-reason and invoice-service's message: nothing is invoiced, no close marker is written, it does not roll; the other
-subscriptions go on. Every later run asks once more and leaves one more unfinalized draft at invoice-service. billing
-cannot get past it by itself. For a plan billed in arrears: issue the invoice at invoice-service (dated as it allows),
-attach it to the period, and close again. Otherwise the series has to change at invoice-service (a new prefix). An
-immediate cancel answers the `409` and cancels nothing; a fee in a new currency refused this way is billed by that period's
-close. **So run the close soon after periods end, before other invoices of the same series are dated later.**
+**Close order.** `POST /close` over the whole organization closes **every** period that has ended, oldest first across the
+subscriptions (a subscription can have several entries; periods that have not ended get at most the one `force` / `as_of`
+asked for), so a run's own order moves nothing later. With `subscription_id` it closes one period, that subscription's
+oldest; the others' older periods are then dated no earlier than it, so close the organization, and soon after periods
+end: a date moved into the next month moves the revenue and VAT there.
+
+**What is still skipped.** `date_before_series`: other invoices took later dates on all 4 attempts (run it again), or the
+series holds a date after today (numbered before invoice 2.0: it clears on that day). No close or fee marker is written,
+the subscription does not roll, the others go on; an immediate cancel answers the `409` and cancels nothing.
+`due_before_document_date`: the close's `due_date` is before the invoice's date; send a later one. Each of these leaves
+one unfinalized draft at invoice-service, except a `due_date` that was already before the day the invoice belongs to.
 
 **Usage** takes `occurred_at` (epoch ms, or an ISO instant with a zone; default now; at most 5 minutes ahead,
 `400 occurred_at_in_future`). It chooses the period, whenever the reading is sent:

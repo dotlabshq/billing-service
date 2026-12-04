@@ -346,7 +346,7 @@ describe('the fee in advance', () => {
     const s = await advance()
     expect(invoicesRaised).toHaveLength(1)
     expect(lines(0)).toEqual([{ description: 'pro base fee in advance, 2027-01-20 to 2027-02-20', quantity: 1, unit_price_cents: 5000 }])
-    expect(invoicesRaised[0]!.metadata).toEqual({ billing_subscription_id: s.id, billing_period_start: s.current_period_start })
+    expect(invoicesRaised[0]!.metadata).toEqual({ billing_subscription_id: s.id, billing_period_start: s.current_period_start, billing_period_end: s.current_period_end })
     expect(await invoices(s.id)).toMatchObject([{ kind: 'fee', total_cents: 5000, period_start: s.current_period_start }])
     invoiceService.book.set('x', { id: 'x', status: 'finalized', customer_id: 'cus_1', currency: 'EUR', total_cents: 1, number: 9, number_text: '9', payment_status: 'unpaid' })
     expect((await app.post(`/api/subscriptions/${s.id}/invoices`, { invoice_id: 'x', period_start: s.current_period_start })).status).toBe(409)

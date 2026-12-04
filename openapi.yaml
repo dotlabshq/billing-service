@@ -646,12 +646,12 @@ paths:
         subscription), rates each, raises an invoice through invoice-service,
         writes a close marker and rolls the period forward.
 
-        Each invoice is dated the period's last day (a fee in advance on its own
-        invoice: the period's first day), never after today. Over the whole
-        organization every ended period is closed, oldest first; one named
-        subscription closes one period. A period invoice-service refuses
-        (`date_before_series`: the series holds a later date) is skipped with
-        that reason and a `message`: nothing invoiced, no marker, no roll.
+        Each invoice is dated the later of the period's last day (a fee in advance
+        on its own invoice: the period's first day) and the invoice series' latest
+        date, never after today; a moved one has `date_shifted_from`. Over the
+        whole organization every ended period is closed, oldest first; one named
+        subscription closes one period. `date_before_series` (other invoices kept
+        taking later dates) skips with a `message`: no marker, no roll.
 
         **Idempotent and resumable.** The marker is per subscription-period, so
         re-running produces one invoice per period rather than a second one, and
@@ -894,6 +894,8 @@ components:
         invoice_number: { type: [integer, "null"] }
         display_number: { type: [string, "null"] }
         message: { type: string, description: What a refusal said }
+        date_shifted_from: { type: string, format: date, description: "The day the invoice belongs to, when its series moved it later" }
+        fee_date_shifted_from: { type: string, format: date, description: "The same for the next period's fee on its own invoice" }
         total_cents: { type: integer }
         currency: { type: string }
         status: { type: string, enum: [closed, already-closed, skipped] }

@@ -656,6 +656,13 @@ export interface CloseResultDto {
   reason?: string
   /** What a refusal said. */
   message?: string
+  /**
+   * The invoice is dated later than the day it belongs to, which this is (`YYYY-MM-DD`): its series already held a later
+   * date, and numbers and dates rise together.
+   */
+  date_shifted_from?: string
+  /** The same, for the next period's fee in advance when it got an invoice of its own (a plan in another currency). */
+  fee_date_shifted_from?: string
 }
 export interface CloseResultDeprecated {
   /** @deprecated Read `subscription_id`. */

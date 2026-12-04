@@ -74,11 +74,12 @@ await billing.recordUsage({ subscription_id: sub.id, metric_code: 'api_calls', q
 await billing.listUsage({ subscription_id: sub.id, from: '2027-01-01', to: '2027-01-31' })   // by occurred_at
 const r = await billing.closePeriods({ due_date: '2027-02-14' })
 // every ended period, oldest first; each entry has display_number, and a refused one reason + message
-r.skipped.filter((e) => e.reason === 'date_before_series')
+r.closed.filter((e) => e.date_shifted_from)          // dated later than the day it belongs to: the series was already there
 ```
 
 A closed period refuses usage (`period_closed`); more than 5 minutes ahead is `occurred_at_in_future`. Invoices are dated
-the period's last day (a fee in advance: its first; an immediate cancel: that day). CLI: `billing usage record
+the period's last day (a fee in advance: its first; an immediate cancel: that day), or the series' latest date when that is
+later (`date_shifted_from`; a fee's own invoice: `fee_date_shifted_from`). CLI: `billing usage record
 --occurred-at <instant>`, `billing usage ls --from 2027-01-01 --to 2027-01-31`, `billing close --due-date 2027-02-14`.
 **Needs billing-service 1.5.0 and invoice-service 2.0.0**; an older billing-service ignores `occurred_at` and `due_date`.
 

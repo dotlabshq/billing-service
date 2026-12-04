@@ -237,9 +237,9 @@ dtab billing close --subscription <sub-ref> --force --due-in 14
 So a cron that fires `dtab billing close` hourly or daily is completely safe: it bills
 each period once, when it comes due, and does nothing the rest of the time.
 
-**Dates (1.5.0).** An invoice is dated its period's last day, and a run closes every ended period oldest first. An entry
-skipped with `date_before_series` means the invoice series already has a later date: run the close soon after periods
-end, and see the [README](../README.md#dates-invoices-and-usage-150) for what to do.
+**Dates (1.5.0).** An invoice is dated its period's last day, or the invoice series' latest date when that is later, and a
+run closes every ended period oldest first. Run the close soon after periods end, so December's invoices stay in December.
+See the [README](../README.md#dates-invoices-and-usage-150).
 
 ---
 

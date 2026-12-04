@@ -433,7 +433,7 @@ function usageCommand(http: ApiClient, cli: string): Command {
 }
 
 // ── close (period-close cron) ─────────────────────────────────────────────────
-type CloseResult = { subscription_short_id: string; period: number; invoice_number: number | null; display_number?: string | null; total_cents: number; currency: string; status: string; reason?: string; message?: string }
+type CloseResult = { subscription_short_id: string; period: number; invoice_number: number | null; display_number?: string | null; total_cents: number; currency: string; status: string; reason?: string; message?: string; date_shifted_from?: string; fee_date_shifted_from?: string }
 type CloseReport = { locked: boolean; closed: CloseResult[]; skipped: CloseResult[] }
 
 function closeCommand(http: ApiClient): Command {
@@ -465,10 +465,11 @@ function closeCommand(http: ApiClient): Command {
           { key: 'status', label: 'STATUS' },
           { key: 'invoice_number', label: 'INVOICE', fmt: (v, r) => (r as CloseResult).display_number ?? (v == null ? '—' : `#${v}`) },
           { key: 'total_cents', label: 'TOTAL', fmt: (v, r) => fmtMoney(v as number, (r as CloseResult).currency) },
-          { key: 'reason', label: 'NOTE', fmt: (v) => (v as string) ?? '' },
+          { key: 'reason', label: 'NOTE', fmt: (v, r) => (v as string) ?? ((r as CloseResult).date_shifted_from ? `dated later than ${(r as CloseResult).date_shifted_from}` : '') },
           { key: 'period', label: 'PERIOD', wide: true, fmt: (v) => fmtDate(v as number) },
         ] as ColDef<CloseResult>[], { emptyHint: 'No subscriptions to close.' })
         for (const r of rows) if (r.message) console.log(`  ${r.subscription_short_id}: ${r.message}`)
+        for (const r of rows) if (r.fee_date_shifted_from) console.log(`  ${r.subscription_short_id}: the next period's fee is dated later than ${r.fee_date_shifted_from}`)
         summary(`${rep.closed.length} closed, ${rep.skipped.length} skipped${rep.locked ? '' : `  ${clr.dim}(no lock)${clr.reset}`}`)
       }, 'subscription_short_id')
     })

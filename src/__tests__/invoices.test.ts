@@ -83,7 +83,7 @@ describe('invoices billing raises', () => {
     const s = await subscribed()
     at('2027-02-20T13:00:00Z')
     await close(s.id)
-    expect(invoicesRaised[0]!.metadata).toEqual({ billing_subscription_id: s.id, billing_period_start: s.current_period_start })
+    expect(invoicesRaised[0]!.metadata).toEqual({ billing_subscription_id: s.id, billing_period_start: s.current_period_start, billing_period_end: s.current_period_end })
     expect(await invoices(s.id)).toEqual([{ period_start: s.current_period_start, period_end: s.current_period_end, invoice_id: 'inv_1', total_cents: 5000, currency: 'EUR', kind: 'close' }])
   })
 

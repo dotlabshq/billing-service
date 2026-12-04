@@ -2,7 +2,7 @@
 
 billing-service and `@baseworks/billing` are versioned together (one number, both packages).
 
-## 1.5.0 — 2026-12-03
+## 1.5.0 — 2026-12-04
 
 Workspace [ADR 0010](../../docs/adr/0010-document-dates-and-numbers.md), step 3: the invoices billing raises have a
 business date, and usage is filed by when it happened. **Needs invoice-service ≥ 2.0.0, deployed first** (a 1.x service
@@ -20,15 +20,22 @@ ignores `document_date` and answers no `display_number`). **No rollback once 1.5
   `billing_close_periods` `due_date`; `due_at` deprecated). `@baseworks/billing` depends on `@baseworks/core` ^0.6.0.
 
 ### Changed
-- **Invoices are dated by what they are for:** a period close the period's last day, a fee in advance the period's first
-  day, an immediate cancel the cancel day; never after today (a forced close before the period ended is dated today).
-  billing sends `document_date` and `due_date`, no longer `due_at`.
+- **Invoices are dated by what they are for, never before their series' latest** (D8): `document_date` is the later of the
+  day the invoice belongs to (a period close: the period's last day; a fee in advance: its first day; an immediate cancel:
+  the cancel day) and the series' latest `document_date`; never after today (a forced close before the period ended is
+  dated today). billing finalizes with the day it belongs to and, on `409 date_before_series`, finalizes the same draft
+  again with the refusal's `latest_document_date`, at most 3 times. A moved invoice has `metadata.date_shifted_from`
+  (the day it belonged to), and the close entry `date_shifted_from` (`fee_date_shifted_from` for a next period's fee on
+  its own invoice). billing sends `document_date` and `due_date`, no longer `due_at`.
+- Invoice metadata has `billing_period_end` beside `billing_period_start`.
 - **A close over the whole organization closes every ended period, oldest first**, not one per subscription, so it never
   dates backwards. A close of one named subscription still closes one period, its oldest.
-- **`409 date_before_series`** from invoice-service stops that subscription: a skipped result with that `reason`, no
-  invoice, no close marker, no roll; the others are closed. An immediate cancel answers it and cancels nothing. A fee in a
-  new currency refused this way is billed by that period's own close instead. invoice-service keeps the unfinalized draft.
-- A `due_date` before an invoice's date skips it (`due_before_document_date`) and drafts nothing.
+- If a date still cannot be had (other invoices took later ones on all 4 attempts, or the series holds a date after today,
+  from before invoice 2.0), that subscription is skipped with `date_before_series`: no close marker or fee marker, no roll,
+  the others go on, and a later run tries again. An immediate cancel answers the `409` and cancels nothing. invoice-service
+  keeps that one unfinalized draft.
+- A `due_date` before the day an invoice belongs to skips it (`due_before_document_date`) and drafts nothing; one before the
+  day the series moves it to skips it too, leaving the draft.
 - **The usage period is chosen by `occurred_at`.** A closed period, one before the current period, and a period closed by
   `force` refuse (`409 period_closed`); `400 occurred_before_start`; `409 subscription_ended` after the end of one set to
   cancel at period end. Usage sent after a period ended now goes into the following period unless `occurred_at` says it

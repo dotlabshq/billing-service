@@ -1,6 +1,6 @@
 /**
- * billing-service 1.5.0, workspace ADR 0010: the dates of the invoices billing raises, a close run that never dates
- * backwards and what it does when invoice-service refuses all the same, and usage filed by `occurred_at`. The clock is
+ * billing-service 1.5.0, workspace ADR 0010: the dates of the invoices billing raises (D8: never before the series'
+ * latest), a close run that goes oldest first, and usage filed by `occurred_at`. The clock is
  * set per test (`Date` only). The fake invoice-service refuses an earlier date than its latest, as the real one does.
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -156,81 +156,162 @@ describe('a close run never dates backwards', () => {
   })
 })
 
-describe('409 date_before_series', () => {
-  it('stops that subscription with the reason: no marker, no roll, one attempt a run; the others are closed', async () => {
+describe('an invoice is never dated before the series\' latest (D8)', () => {
+  const metadata = (i: number) => invoicesRaised[i]!.metadata!
+  /** Another invoice of the series gets in before every one of the next `times` finalizes, each a day later. */
+  function racing(times: number, from: string) {
+    let n = 0
+    invoiceService.racing = () => {
+      if (n < times) invoiceService.latest_date = new Date(ms(`${from}T00:00:00Z`) + n++ * 86_400_000).toISOString().slice(0, 10)
+    }
+  }
+
+  it('a later invoice issued by hand: the close dates on that day, says what it moved from, and keeps the service period', async () => {
     await plan('std')
     const a = await subscribe('std') // ends 02-20
     at('2027-02-05T12:00:00Z')
     const b = await subscribe('std', {}, 'cus_2') // ends 03-05
     at('2027-03-25T12:00:00Z')
-    invoiceService.latest_date = '2027-03-01' // somebody else numbered an invoice of the series on 1 March
-    const r = await closeAll()
-    expect(r.closed.map((c: any) => c.subscription_id)).toEqual([b.id])
-    expect(r.skipped).toHaveLength(1)
-    expect(r.skipped[0]).toMatchObject({ subscription_id: a.id, status: 'skipped', reason: 'date_before_series', invoice_id: null, total_cents: 0, period: a.current_period_start })
-    expect(r.skipped[0].message).toMatch(/nothing invoiced.*dated 2027-03-01.*draft inv_1 is left/s)
-    expect(finalizesSent).toHaveLength(2) // a once, b once
-    expect((await markers()).map((m) => m['subscription_id'])).toEqual([b.id])
-    expect((await getSub(a.id)).current_period_start).toBe(a.current_period_start)
-    // the next run asks once more and says the same (b is not due again yet)
-    const again = await closeAll()
-    expect(again.skipped.map((c: any) => c.reason).sort()).toEqual(['date_before_series', 'not_due'])
-    expect(finalizesSent).toHaveLength(3)
-  })
-
-  it('a stuck period of a plan billed in arrears is closed once an invoice issued elsewhere is attached to it', async () => {
-    await plan('std')
-    const a = await subscribe('std')
-    at('2027-03-01T12:00:00Z')
     invoiceService.latest_date = '2027-03-01'
-    expect((await close(a.id)).skipped[0].reason).toBe('date_before_series')
-    invoiceService.book.set('by_hand', { id: 'by_hand', status: 'finalized', customer_id: 'cus_1', currency: 'EUR', total_cents: 5000, number: 2, number_text: '2', payment_status: 'unpaid' })
-    expect((await app.post(`/api/subscriptions/${a.id}/invoices`, { invoice_id: 'by_hand', period_start: a.current_period_start })).status).toBe(201)
-    expect((await close(a.id)).closed[0]).toMatchObject({ reason: 'invoice_attached', total_cents: 0 })
-    expect((await getSub(a.id)).current_period_start).toBe(a.current_period_end)
+    const r = await closeAll()
+    expect(r.skipped).toEqual([])
+    expect(r.closed.map((c: any) => [c.subscription_id, c.date_shifted_from])).toEqual([[a.id, '2027-02-20'], [b.id, undefined], [a.id, undefined]])
+    // the same draft again, on the day the series says
+    expect(dates()).toEqual(['2027-02-20', '2027-03-01', '2027-03-05', '2027-03-20'])
+    expect(invoicesRaised).toHaveLength(3)
+    expect(metadata(0)).toEqual({ billing_subscription_id: a.id, billing_period_start: a.current_period_start, billing_period_end: a.current_period_end, date_shifted_from: '2027-02-20' })
+    expect(metadata(1)).not.toHaveProperty('date_shifted_from')
+    expect((await markers()).length).toBe(3)
   })
 
-  it('an immediate cancel is refused with it, and nothing is canceled', async () => {
+  it('nothing later in the series: nothing moves, nothing says it did', async () => {
+    await plan('std')
+    const s = await subscribe('std')
+    at('2027-02-25T09:00:00Z')
+    invoiceService.latest_date = '2027-02-20' // the same day is not later
+    const r = await close(s.id)
+    expect(r.closed[0]).not.toHaveProperty('date_shifted_from')
+    expect(dates()).toEqual(['2027-02-20'])
+    expect(metadata(0)).not.toHaveProperty('date_shifted_from')
+  })
+
+  it('other invoices racing in: finalized on the third repeat', async () => {
+    await plan('std')
+    const s = await subscribe('std')
+    at('2027-03-25T12:00:00Z')
+    racing(3, '2027-03-01')
+    const r = await close(s.id)
+    expect(r.closed[0]).toMatchObject({ date_shifted_from: '2027-02-20' })
+    expect(dates()).toEqual(['2027-02-20', '2027-03-01', '2027-03-02', '2027-03-03'])
+  })
+
+  it('and not a fourth: skipped with the reason, no marker, no roll; the next run closes it', async () => {
+    await plan('std')
+    const s = await subscribe('std')
+    at('2027-03-25T12:00:00Z')
+    racing(99, '2027-03-01')
+    const r = await close(s.id)
+    expect(r.closed).toEqual([])
+    expect(r.skipped[0]).toMatchObject({ status: 'skipped', reason: 'date_before_series', invoice_id: null, total_cents: 0 })
+    expect(r.skipped[0].message).toMatch(/nothing invoiced.*draft inv_1 is left/s)
+    expect(dates()).toHaveLength(4)
+    expect(await markers()).toEqual([])
+    expect((await getSub(s.id)).current_period_start).toBe(s.current_period_start)
+    invoiceService.racing = null
+    expect((await close(s.id)).closed[0]).toMatchObject({ date_shifted_from: '2027-02-20' })
+  })
+
+  it('a series dated after today (from before invoice 2.0) is not taken over', async () => {
+    await plan('std')
+    const s = await subscribe('std')
+    at('2027-02-25T09:00:00Z')
+    invoiceService.latest_date = '2027-02-26'
+    expect((await close(s.id)).skipped[0].reason).toBe('date_before_series')
+    expect(dates()).toEqual(['2027-02-20'])
+    expect(await markers()).toEqual([])
+  })
+
+  it('a due date before the day the series moves it to: skipped, no marker', async () => {
+    await plan('std')
+    const s = await subscribe('std')
+    at('2027-03-25T12:00:00Z')
+    invoiceService.latest_date = '2027-03-10'
+    const r = await close(s.id, { due_date: '2027-03-01' })
+    expect(r.skipped[0]).toMatchObject({ reason: 'due_before_document_date' })
+    expect(r.skipped[0].message).toMatch(/2027-03-10.*draft inv_1 is left/s)
+    expect(await markers()).toEqual([])
+  })
+
+  it('an immediate cancel uses the same rule, for its ended periods too', async () => {
     await plan('std')
     const s = await subscribe('std')
     at('2027-03-05T09:00:00Z')
     invoiceService.latest_date = '2027-03-01'
+    expect((await app.post(`/api/subscriptions/${s.id}/cancel`, {})).status).toBe(200)
+    expect(dates()).toEqual(['2027-02-20', '2027-03-01', '2027-03-05'])
+    expect(metadata(0)['date_shifted_from']).toBe('2027-02-20')
+    expect(metadata(1)).not.toHaveProperty('date_shifted_from')
+  })
+
+  it('an immediate cancel that cannot get a date answers 409 and cancels nothing', async () => {
+    await plan('std')
+    const s = await subscribe('std')
+    at('2027-03-25T09:00:00Z')
+    racing(99, '2027-03-01')
     const body = await refused(await app.post(`/api/subscriptions/${s.id}/cancel`, {}), 409, 'date_before_series')
     expect(body.message).toMatch(/^Nothing was canceled/)
     expect((await getSub(s.id)).status).toBe('active')
     expect(await markers()).toEqual([])
   })
 
-  it('a first fee dated before the series: the subscription stands with a warning', async () => {
+  it('a first fee that belongs before the series\' latest is dated that day', async () => {
     await plan('adv', { bill_base: 'advance' })
     invoiceService.latest_date = '2027-01-15'
     const s = await subscribe('adv', { start_date: '2026-12-01' }) // the current period began on 01-01
-    expect(s.warning).toMatch(/first fee was not invoiced/)
-    expect(dates()).toEqual(['2027-01-01'])
+    expect(s.warning).toBeUndefined()
+    expect(dates()).toEqual(['2027-01-01', '2027-01-15'])
+    expect(metadata(0)).toMatchObject({ date_shifted_from: '2027-01-01', billing_period_start: ms('2027-01-01T00:00:00Z'), billing_period_end: ms('2027-02-01T00:00:00Z') })
   })
 
-  it('a fee in a new currency refused: the closed period stays closed, the subscription moves on and that period\'s close bills the fee', async () => {
+  /** An EUR subscription anchored on the 1st, moving to a USD plan billed in advance; the close on 02-02 is due. */
+  async function changingCurrency() {
     await plan('eur')
     await plan('usd', { currency: 'USD', bill_base: 'advance' })
     const s = await subscribe('eur', { billing_anchor_day: 1 })
     await app.post(`/api/subscriptions/${s.id}/plan`, { plan_id: 'usd' })
     at('2027-02-02T08:00:00Z')
-    // the close's own invoice (01-31) passes; then the series moves past 02-01
-    const realFetch = globalThis.fetch
-    let finalized = 0
-    globalThis.fetch = (async (i: RequestInfo | URL, init?: RequestInit) => {
-      const res = await realFetch(i, init)
-      if (String(i).endsWith('/finalize') && ++finalized === 1) invoiceService.latest_date = '2027-02-02'
-      return res
-    }) as typeof fetch
+    return s
+  }
+
+  it('a fee in a new currency uses the same rule; the close\'s entry says so', async () => {
+    const s = await changingCurrency()
+    // the close's own invoice (01-31) passes; then another invoice is dated 02-02
+    let n = 0
+    invoiceService.racing = () => { if (++n === 2) invoiceService.latest_date = '2027-02-02' }
     const r = await close(s.id)
-    globalThis.fetch = realFetch
+    expect(r.skipped).toEqual([])
+    expect(r.closed[0]).toMatchObject({ fee_date_shifted_from: '2027-02-01' })
+    expect(r.closed[0]).not.toHaveProperty('date_shifted_from')
+    expect(dates()).toEqual(['2027-01-31', '2027-02-01', '2027-02-02'])
+    expect((await raw().query('fees', {})).rows).toHaveLength(1)
+    expect((await getSub(s.id)).current_period_start).toBe(ms('2027-02-01T00:00:00Z'))
+  })
+
+  it('a fee in a new currency that cannot get a date waits: no marker, no roll; the next run raises it', async () => {
+    const s = await changingCurrency()
+    let n = 0
+    invoiceService.racing = () => { if (++n >= 2) invoiceService.latest_date = n === 2 ? '2027-02-02' : '2099-01-01' }
+    const r = await close(s.id)
     expect(r.closed).toHaveLength(1)
     expect(r.skipped[0]).toMatchObject({ reason: 'date_before_series', period: ms('2027-02-01T00:00:00Z'), currency: 'USD' })
     expect((await raw().query('fees', {})).rows).toEqual([])
+    expect((await getSub(s.id)).current_period_start).toBe(s.current_period_start)
+    invoiceService.racing = null
+    invoiceService.latest_date = '2027-02-02'
+    const again = await close(s.id)
+    expect(again.skipped[0]).toMatchObject({ reason: 'already_closed', fee_date_shifted_from: '2027-02-01' })
+    expect((await raw().query('fees', {})).rows).toHaveLength(1)
     expect(await getSub(s.id)).toMatchObject({ plan_code: 'usd', current_period_start: ms('2027-02-01T00:00:00Z') })
-    at('2027-03-02T08:00:00Z')
-    expect((await close(s.id)).closed[0]).toMatchObject({ total_cents: 10000, currency: 'USD' }) // February's fee and March's in advance
   })
 })
 
