@@ -410,6 +410,35 @@ paths:
         "429": { description: "too_many_changes: cancel at period end was changed too often this period" }
         "502": { description: "invoice_failed: the period could not be invoiced, so nothing was canceled" }
 
+  /subscriptions/{ref}/release:
+    parameters:
+      - { name: ref, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [subscriptions]
+      summary: Release by the managing provider (1.6.0)
+      description: |
+        The service of the payment provider that manages this subscription ends it without a report of its own, because
+        the provider can no longer see it (`provider_mode_switched`: the org moved from Stripe test keys to live keys).
+        Only a service token whose name is the subscription's `provider` (`stripe`, or `stripe-service`, for `stripe`).
+        It ends at once: `status: canceled`, `ended_reason` the reason. Nothing is invoiced, no withdrawal is weighed and
+        no refund is recorded as due: the provider collected. Event `SubscriptionReleasedByProvider`. A later provider
+        report does not bring it back. Takes the close's lock.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              properties:
+                reason: { type: string, enum: [provider_mode_switched] }
+      responses:
+        "200": { description: "The subscription, canceled (as it is, with nothing written, if it had ended already)" }
+        "400": { description: "bad_reason: reason is missing or not on the list (`reasons` names it)" }
+        "403": { description: "forbidden: not the service of the provider that manages it — people, administrators, API tokens, agents, org keys and other services" }
+        "404": { description: No such subscription in this org }
+        "409": { description: "not_provider_managed: no provider_ref (cancel it instead) · close_in_progress · conflict" }
+
   /subscriptions/{ref}/resume:
     parameters:
       - { name: ref, in: path, required: true, schema: { type: string } }

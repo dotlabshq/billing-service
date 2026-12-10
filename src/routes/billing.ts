@@ -33,6 +33,8 @@ const CreateSub = z.object({
   customer_id: z.string().min(1), plan_id: z.string().min(1), collection: z.enum(['invoice', 'provider']).optional(),
   billing_anchor_day: z.number().int().min(1).max(31).optional(), start_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
 }).refine((d) => d.billing_anchor_day === undefined || d.start_date === undefined, { message: 'Give billing_anchor_day or start_date, not both' })
+// The reason is checked by the store against its closed list (`bad_reason`), so the refusal names the reasons.
+const ReleaseSub = z.object({ reason: z.string().optional() })
 const CancelSub = z.object({ reason: z.string().optional(), at_period_end: z.boolean().optional() })
 const ChangePlan = z.object({ plan_id: z.string().min(1), effective: z.literal('now').optional() })
 const SettleRefund = z.object({ note: z.string().trim().min(1).max(1000) })
@@ -153,6 +155,11 @@ export function billingRouter(store: Store, orgBaseUrl: string, customersBaseUrl
   const providerOnly: MiddlewareHandler = async (c, next) =>
     c.get('org_role') === 'service' ? next() : c.json({ error: 'forbidden', message: 'Only a payment provider service reports provider state' }, 403)
 
+  // A service's own identity, nothing acting for anyone: an org key says `type: service` too, but is a `machine`.
+  const serviceOnly: MiddlewareHandler = async (c, next) =>
+    (c.get('principal') as { kind?: string } | undefined)?.kind === 'service' && c.get('org_role') === 'service'
+      ? next() : c.json({ error: 'forbidden', message: 'Only the service of the payment provider that manages a subscription releases it' }, 403)
+
   const orgOf = (c: { get: (k: string) => unknown }) => c.get('org_id') as string
   const realmOf = (c: { get: (k: string) => unknown }) => c.get('realm_token') as string
 
@@ -261,6 +268,16 @@ export function billingRouter(store: Store, orgBaseUrl: string, customersBaseUrl
     })
     const caller = await callerOf(c)
     const subscription = await locked(org_id, () => store.cancelSubscription(org_id, c.req.param('ref'), { reason: reason ?? '', at_period_end }, caller, auditOf(c, { org_id }), invoicer).catch(fail))
+    return c.json({ subscription })
+  })
+  // The provider's own service ends a subscription it manages but can no longer see (1.6.0). Not a cancel: no invoice,
+  // no withdrawal, nothing owed back. Only a service, and only the one of the provider recorded on the subscription
+  // (the store checks the name); a person, an admin, an API token, an agent or an org key is refused here.
+  app.post('/subscriptions/:ref/release', serviceOnly, body(ReleaseSub), async (c) => {
+    const org_id = orgOf(c)
+    const p = c.get('principal') as { id: string; actor: string }
+    const subscription = await locked(org_id, () => store.releaseByProvider(org_id, c.req.param('ref'), c.req.valid('json').reason ?? '',
+      { name: p.id, actor: p.actor }, auditOf(c, { org_id })).catch(fail))
     return c.json({ subscription })
   })
   // Undo "cancel at period end".

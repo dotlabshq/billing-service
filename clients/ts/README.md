@@ -66,6 +66,17 @@ Errors throw `BillingError` (`.status`, `.code`): `409 code_taken`,
 `409 already_canceled`, `409 subscription_canceled` (usage on a canceled sub),
 `403 forbidden` with `permission` (the action org-service says the caller lacks: `billing.read`, `.subscribe`, `.meter`, `.configure`, `.close`).
 
+## A provider release (1.6.0)
+
+For the payment provider's own service (stripe-service) only: ends a subscription the provider manages but can no longer
+see (the org moved from Stripe test keys to live keys). Anyone else gets `403 forbidden`; no invoice, no refund due.
+
+```ts
+await billing.releaseSubscription(sub.id, 'provider_mode_switched') // → status 'canceled', ended_reason the reason
+```
+
+`400 bad_reason` (not on the list), `409 not_provider_managed` (no `provider_ref`); an ended one answers as it is.
+
 ## Dates (1.5.0)
 
 ```ts

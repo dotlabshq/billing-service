@@ -136,6 +136,16 @@ export const SubscriptionEvents = defineAggregate('subscription', {
     withdrawn_at: z.number().int().optional(),
     at: z.number().int(),
   }),
+  // The provider that manages a subscription ended it without a report of its own (1.6.0): it can no longer see the
+  // subscription (`provider_mode_switched`: the org moved from test to live keys). Ends it like a cancel; nothing is
+  // invoiced and nothing is owed back, the provider collected. `by` is the service's actor (`service:<name>`).
+  SubscriptionReleasedByProvider: z.object({
+    reason: z.enum(['provider_mode_switched']),
+    provider: z.string().min(1),
+    provider_ref: z.string().min(1),
+    by: z.string().min(1),
+    at: z.number().int(),
+  }),
   // ── written only by the provider path (PUT /subscriptions/:ref/provider) ──
   // The provider's own id for this subscription, set once.
   SubscriptionProviderLinked: z.object({

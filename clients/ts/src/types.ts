@@ -596,6 +596,9 @@ export interface CancelSubscriptionOptions {
   at_period_end?: boolean
 }
 
+/** Why a provider's own service released a subscription it manages (1.6.0). A closed list. */
+export type ReleaseReason = 'provider_mode_switched'
+
 export type RefundStatus = 'due' | 'settled'
 
 /** A fee invoiced in advance and withdrawn from, to be paid back by a person. */

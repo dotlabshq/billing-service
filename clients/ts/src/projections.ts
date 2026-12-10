@@ -77,6 +77,8 @@ export const readSubscriptions = defineProjection('subscriptions', SubscriptionE
   })),
   // An ended subscription has nothing waiting; neither has one whose plan was just set.
   SubscriptionCanceled: on.SubscriptionCanceled.upsert((e) => ({ status: 'canceled', ended_reason: e.reason, withdrawn_at: e.withdrawn_at!, pending_plan_id: '', pending_plan_code: '', pending_plan_at: 0 })),
+  // Ended by the provider's own service: canceled, the reason where every end keeps it.
+  SubscriptionReleasedByProvider: on.SubscriptionReleasedByProvider.upsert((e) => ({ status: 'canceled', ended_reason: e.reason, pending_plan_id: '', pending_plan_code: '', pending_plan_at: 0 })),
   SubscriptionProviderLinked: on.SubscriptionProviderLinked.upsert((e) => ({
     provider: e.provider,
     provider_ref: e.provider_ref,

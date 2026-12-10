@@ -7,7 +7,7 @@ import type {
   CreateMetricInput, UpdateMetricInput,
   CreatePlanInput, UpdatePlanInput,
   CreateSubscriptionInput, RecordUsageInput, ProviderSubscriptionState,
-  PageOptions, SubscriptionInvoice, ListSubscriptionInvoicesOptions, AttachInvoiceInput, CancelSubscriptionOptions, CreatedSubscription,
+  PageOptions, SubscriptionInvoice, ListSubscriptionInvoicesOptions, AttachInvoiceInput, CancelSubscriptionOptions, ReleaseReason, CreatedSubscription,
   Refund, ListRefundsOptions, ChangePlanOptions,
 } from './types.js'
 
@@ -25,7 +25,7 @@ export type {
   CreateMetricInput, UpdateMetricInput, CreatePlanInput, UpdatePlanInput,
   CreateSubscriptionInput, RecordUsageInput, ProviderSubscriptionState,
   AttachmentRow, PageOptions, SubscriptionInvoice, ListSubscriptionInvoicesOptions, AttachInvoiceInput,
-  BillBase, CoveredUsage, FeeRow, CancelSubscriptionOptions, CreatedSubscription,
+  BillBase, CoveredUsage, FeeRow, CancelSubscriptionOptions, ReleaseReason, CreatedSubscription,
   Refund, RefundRow, RefundStatus, RefundReason, ListRefundsOptions, ChangePlanOptions,
 } from './types.js'
 
@@ -234,6 +234,14 @@ export class BillingClient {
   async cancelSubscription(ref: string, reason?: string, opts: CancelSubscriptionOptions = {}): Promise<Subscription> {
     const body = { reason: reason ?? '', ...(opts.at_period_end ? { at_period_end: true } : {}) }
     return oldNamesOnSubscription((await this.api<{ subscription: Subscription }>('POST', `/subscriptions/${ref}/cancel`, body)).subscription)
+  }
+  /**
+   * End a subscription a payment provider manages, as that provider's own service (1.6.0), when the provider can no
+   * longer report it (`provider_mode_switched`). Service tokens only, and only the managing provider's: everyone else
+   * gets 403. Nothing is invoiced or owed back; an ended subscription answers as it is.
+   */
+  async releaseSubscription(ref: string, reason: ReleaseReason): Promise<Subscription> {
+    return oldNamesOnSubscription((await this.api<{ subscription: Subscription }>('POST', `/subscriptions/${ref}/release`, { reason })).subscription)
   }
   /** Undo "cancel at period end", before the period ends (`too_many_changes`: wait for the next period). */
   async resumeSubscription(ref: string): Promise<Subscription> {

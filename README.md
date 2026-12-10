@@ -67,6 +67,7 @@ under `/api`.
 | `PATCH` | `/subscriptions/:ref` | `billing.configure` — set `limits_override`, a deal with one customer |
 | `POST` | `/subscriptions/:ref/cancel` | `billing.subscribe` — cancel now (invoicing the current period up to today) or `at_period_end` (a provider-linked one ends at the provider) |
 | `PUT` | `/subscriptions/:ref/provider` | a payment provider's **service token only**, no permission names it; idempotent |
+| `POST` | `/subscriptions/:ref/release` | the **managing provider's own service only** (1.6.0) — end a provider-managed subscription the provider can no longer see; `{ reason: "provider_mode_switched" }`; no invoice, no refund due |
 | `POST` | `/subscriptions/:ref/resume` | `billing.subscribe` — undo cancel at period end |
 | `GET` | `/refunds` | `billing.refund.read` — fees owed back (`?status=due\|settled`, paged) |
 | `POST` | `/refunds/:id/settle` | `billing.subscription.manage` — `{ note }`: it was paid back |
@@ -289,6 +290,27 @@ reports back, it never creates one.
   Billing records only what differs. The close skips these
   (`provider_collected`), and once linked their plan and end change at the
   provider (`409 managed_by_provider` here).
+- **A provider release** (1.6.0). When the provider can no longer see a
+  subscription it manages — an org that moved from Stripe test keys to live
+  keys: test-mode subscriptions are invisible to live calls and test webhooks
+  are ignored — nothing would ever end it, and the customer could not buy
+  again. The provider's own service then calls
+  `POST /api/subscriptions/:ref/release` `{ reason }`:
+  - only a service token (`kind: service`) whose name is the subscription's
+    `provider` (`stripe`, or `stripe-service` as the legacy token says it).
+    People, administrators, API tokens, agents, org keys and every other
+    service get `403 forbidden`;
+  - `reason` from a closed list, today only `provider_mode_switched`
+    (`400 bad_reason`, naming the list);
+  - it ends the subscription at once: `status: canceled`, `ended_reason` the
+    reason. No invoice, no withdrawal, no refund due — the provider collected.
+    Event `SubscriptionReleasedByProvider { reason, provider, provider_ref, by, at }`;
+  - already ended: `200`, the subscription as it is, nothing written. No
+    `provider_ref`: `409 not_provider_managed` (cancel it instead). It takes
+    the close's lock (`409 close_in_progress`);
+  - a later report for it does not bring it back (`409 already_canceled`, or
+    nothing written if it says `canceled`), and the customer may be subscribed
+    again: a new subscription, linked by the provider's next checkout.
 - One live (`incomplete | active | past_due`) subscription per customer
   (`409 already_subscribed`, naming it). From an active free plan, a paid
   provider-collected one may open beside it; the free one ends as `upgraded`
@@ -321,7 +343,8 @@ A read-only credential (a read-only API token, an agent or key with read access)
 A **service token** is a plane caller acting as itself (stripe-service): it is not asked about. It may subscribe and meter
 (`service: true`), it is **refused the price list and the close** with `403 forbidden` naming the permission (they are an
 organization's own decisions, `permit(org, action, { service: false })`), and it alone may report a payment provider's
-state on `PUT /api/subscriptions/:ref/provider`. Which services may do what is otherwise not narrowed yet.
+state on `PUT /api/subscriptions/:ref/provider`. Only the managing provider's own service may release a subscription
+(`POST /api/subscriptions/:ref/release`). Which services may do what is otherwise not narrowed yet.
 
 Who is acting is on every event: each emit carries the audit envelope of the request (`auditOf(c, { org_id })`), and the
 event's `actor` is `user:<id>`, `agent:<name>@<handle>`, `machine:<key>@<org>` or `service:<name>`.

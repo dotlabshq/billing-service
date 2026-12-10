@@ -31,6 +31,11 @@ export interface CreateSubscriptionData {
   billing_anchor_day?: number | undefined; start_date?: string | undefined
 }
 export interface CancelInput { reason: string; at_period_end?: boolean | undefined }
+/** Why a provider's own service ends a subscription it manages without a report of its own. A closed list. */
+export const RELEASE_REASONS = ['provider_mode_switched'] as const
+export type ReleaseReason = typeof RELEASE_REASONS[number]
+/** The service a release comes from: its name as the token says it (`stripe`, or `stripe-service`) and its actor. */
+export interface ProviderService { name: string; actor: string }
 /** Whether the caller may `billing.subscription.manage`: not held to the withdrawal window or the toggle limit. */
 export interface Caller { admin: boolean }
 export interface RecordUsageInput {
@@ -772,6 +777,35 @@ export function createStore(fb: FoldBase, policy: CancelPolicy = DEFAULT_POLICY)
     return (await getSubscription(org_id, row.id))!
   }
 
+  /** Whether a service is the provider's own: `stripe` for provider `stripe`, also when it signs as `stripe-service`. */
+  const isProvidersService = (provider: string, name: string): boolean => !!provider && (name === provider || name === `${provider}-service`)
+  /**
+   * The provider's own service ends a subscription it manages without a report: the provider can no longer see it
+   * (`provider_mode_switched`). It ends at once. Nothing is invoiced, no withdrawal is weighed and nothing is recorded as
+   * owed back: the provider collected. Ending one that has ended already writes nothing.
+   */
+  async function releaseByProvider(org_id: string, ref: string, reason: string, service: ProviderService, audit: Audit): Promise<Subscription> {
+    if (!(RELEASE_REASONS as readonly string[]).includes(reason)) {
+      throw new StoreError(400, 'bad_reason', `reason is one of: ${RELEASE_REASONS.join(', ')}`, { reasons: [...RELEASE_REASONS] })
+    }
+    const { subscriptions, version } = scoped(org_id)
+    const found = await subRowByRef(org_id, ref); if (!found) throw new StoreError(404, 'not_found', `Subscription not found: ${ref}`)
+    const at_version = await version(found.id) // read before the row: a concurrent change makes this write conflict
+    const row = (await subRowByRef(org_id, found.id))!
+    if (!managedByProvider(row)) throw new StoreError(409, 'not_provider_managed', 'No payment provider manages this subscription: cancel it instead')
+    if (!isProvidersService(row.provider ?? '', service.name)) {
+      throw new StoreError(403, 'forbidden', `Only the service of ${row.provider}, the provider that manages this subscription, may release it`)
+    }
+    if (statusOf(row) === 'canceled') return (await getSubscription(org_id, row.id))!
+    await subscriptions.emit(row.id, at_version, 'SubscriptionReleasedByProvider', {
+      reason: reason as ReleaseReason, provider: row.provider!, provider_ref: row.provider_ref!, by: service.actor, at: Date.now(),
+    }, audit).catch((e: unknown) => {
+      if (e instanceof FoldBaseError && e.status === 409) throw new StoreError(409, 'conflict', 'Subscription changed concurrently — retry')
+      throw e
+    })
+    return (await getSubscription(org_id, row.id))!
+  }
+
   // ── usage (metering, ADR-011) ─────────────────────────────────────────────--
   const toUsage = (r: UsageRow): Usage => ({
     id: r.id, subscription_id: r.subscription_id, metric_code: r.metric_code,
@@ -1387,7 +1421,7 @@ export function createStore(fb: FoldBase, policy: CancelPolicy = DEFAULT_POLICY)
     listSubscriptionInvoices, attachInvoice,
     listMetrics, getMetric, createMetric, updateMetric, archiveMetric,
     listPlans, getPlan, createPlan, updatePlan, archivePlan,
-    listSubscriptions, getSubscription, createSubscription, cancelSubscription, changePlan, reconcileProvider,
+    listSubscriptions, getSubscription, createSubscription, cancelSubscription, releaseByProvider, changePlan, reconcileProvider,
     recordUsage, listUsage, rateSubscriptionPeriod, setSubscriptionLimits,
     resumeSubscription, listRefunds, settleRefund,
     closePeriods,

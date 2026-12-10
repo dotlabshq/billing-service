@@ -38,6 +38,15 @@ describe('the client', () => {
     seen.length = 0
   })
 
+  it('releases as the provider, with the reason as the body', async () => {
+    seen.length = 0
+    answer = { subscription: { ...SUB, status: 'canceled', ended_reason: 'provider_mode_switched' } }
+    const s = await client.releaseSubscription('s1', 'provider_mode_switched')
+    expect(s).toMatchObject({ status: 'canceled', ended_reason: 'provider_mode_switched' })
+    expect(seen).toEqual([['POST', '/subscriptions/s1/release', { reason: 'provider_mode_switched' }]])
+    seen.length = 0
+  })
+
   it('resumes, lists refunds with their filter and page, and settles with a note', async () => {
     seen.length = 0
     answer = { subscription: SUB }

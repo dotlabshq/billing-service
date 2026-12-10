@@ -6,7 +6,7 @@
  * ones that write when the credential says `access: ['read']`, as the real one does. The person here is an
  * administrator of the organization, so the routes that need one are reachable by the kinds that may write at all;
  * a service is the exception both ways: it may subscribe and meter, it is refused the price list and the close,
- * and it alone may report a provider's state.
+ * and it alone may report a provider's state or release what the provider manages.
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import { FoldBase } from '@baseworks/foldbase'
@@ -57,7 +57,7 @@ const KINDS: Kind[] = [
   { name: 'a credential of another organization', token: () => sign({ sub: 'key-9', type: 'service', kind: 'machine', via: 'key', credential_id: 'key-9', org_id: other, role: 'owner', access: ['read', 'write'] }), person: false, wrongOrg: true },
 ]
 
-type Setup = 'none' | 'metric' | 'plan' | 'sub' | 'provider_sub'
+type Setup = 'none' | 'metric' | 'plan' | 'sub' | 'provider_sub' | 'linked_sub'
 interface Ids { metric: string; plan: string; sub: string }
 
 /** What each route needs to exist before it is called, made as the organization's owner. */
@@ -74,8 +74,11 @@ async function arrange(setup: Setup): Promise<Ids> {
   if (setup === 'plan') return ids
   const sub = await json(await call('POST', '/api/subscriptions', owner, setup === 'provider_sub'
     ? { customer_id: 'cus_1', plan_id: ids.plan, collection: 'provider' }
+    : setup === 'linked_sub' ? { customer_id: 'cus_1', plan_id: ids.plan, collection: 'provider' }
     : { customer_id: 'cus_1', plan_id: ids.plan }))
   ids.sub = sub['subscription'].id
+  // Linked by the provider's report, as stripe-service would.
+  if (setup === 'linked_sub') await call('PUT', `/api/subscriptions/${ids.sub}/provider`, makeServiceToken('stripe-service'), { provider: 'stripe', provider_ref: 'sub_x', status: 'active', plan_code: 'standard', current_period_start: 1, current_period_end: 2, cancel_at_period_end: false })
   return ids
 }
 
@@ -94,6 +97,8 @@ const ROUTES: Array<{ name: string; setup: Setup; service: boolean; providerOnly
     name: 'PUT /subscriptions/:ref/provider', setup: 'provider_sub', service: true, providerOnly: true, ok: 200,
     run: (t, i) => call('PUT', `/api/subscriptions/${i.sub}/provider`, t, { provider: 'stripe', provider_ref: 'sub_x', status: 'active', plan_code: 'standard', current_period_start: 1, current_period_end: 2, cancel_at_period_end: false }),
   },
+  // The provider's own service only: the service here is stripe-service, the one that manages it.
+  { name: 'POST /subscriptions/:ref/release', setup: 'linked_sub', service: true, providerOnly: true, ok: 200, run: (t, i) => call('POST', `/api/subscriptions/${i.sub}/release`, t, { reason: 'provider_mode_switched' }) },
   { name: 'POST /usage', setup: 'sub', service: true, ok: 201, run: (t, i) => call('POST', '/api/usage', t, { subscription_id: i.sub, metric_code: 'api_calls', quantity: 3, transaction_id: 'tx-1' }) },
   { name: 'POST /close', setup: 'sub', service: false, ok: 200, run: (t) => call('POST', '/api/close', t, { force: true }) },
 ]

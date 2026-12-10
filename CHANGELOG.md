@@ -2,6 +2,27 @@
 
 billing-service and `@baseworks/billing` are versioned together (one number, both packages).
 
+## 1.6.0 — 2026-12-10
+
+A payment provider's own service may end a subscription it manages but can no longer see. Additive. **No rollback once
+1.6.0 has written `SubscriptionReleasedByProvider`**: an earlier release does not know the event and would fold the
+subscription as still live.
+
+### Added
+- `POST /subscriptions/:ref/release` `{ reason }`: the service of the provider that manages the subscription (its
+  `provider`; `stripe` or `stripe-service` for `stripe`) ends it at once without a report of its own, for an org that
+  moved from Stripe test keys to live keys. `reason` is from a closed list, `provider_mode_switched` (`400 bad_reason`).
+  Everyone else — people, administrators, API tokens, agents, org keys, other services — is `403 forbidden`. No invoice,
+  no withdrawal handling, no `RefundDue`. The answer is the subscription, `status: canceled`, `ended_reason` the reason.
+  Already ended: `200`, nothing written. No `provider_ref`: `409 not_provider_managed`. Takes the close's lock.
+- Event `SubscriptionReleasedByProvider { reason, provider, provider_ref, by, at }` (`by`: the service's actor).
+- Client `releaseSubscription(ref, reason)` and type `ReleaseReason`. No MCP tool and no CLI command: a service-only route.
+
+### Unchanged
+- A provider's later report for a released subscription does not revive it (`409 already_canceled`; a `canceled` report
+  writes nothing). The customer may be subscribed again.
+- `POST /subscriptions/:ref/cancel` still refuses a provider-linked subscription (`409 managed_by_provider`) for everyone.
+
 ## 1.5.0 — 2026-12-04
 
 Workspace [ADR 0010](../../docs/adr/0010-document-dates-and-numbers.md), step 3: the invoices billing raises have a
