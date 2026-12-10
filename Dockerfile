@@ -3,7 +3,7 @@
 # Built in the publish flow: the package.json workspace:* deps resolve to their
 # published versions (changeset) before `npm install` here — same as the other
 # capability services (org-service etc.). Local dev uses the shared plane image.
-FROM node:22-alpine AS builder
+FROM node:25-alpine AS builder
 WORKDIR /app
 
 COPY package.json ./
@@ -15,7 +15,7 @@ COPY src ./src
 RUN npm run build
 
 
-FROM node:22-alpine
+FROM node:25-alpine
 WORKDIR /app
 
 # native/CJS externals kept out of the bundle (installed only if imported)
