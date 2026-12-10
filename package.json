@@ -28,7 +28,7 @@
     "@hono/zod-validator": "^0.4.3",
     "@types/node": "^22.20.0",
     "hono": "^4.13.24",
-    "tsup": "^8.5.1",
+    "tsup": "^9.0.0",
     "tsx": "^4.22.5",
     "typescript": "^5.9.3",
     "vitest": "^4.1.9",
