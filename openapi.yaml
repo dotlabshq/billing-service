@@ -419,7 +419,8 @@ paths:
       description: |
         The service of the payment provider that manages this subscription ends it without a report of its own, because
         the provider can no longer see it (`provider_mode_switched`: the org moved from Stripe test keys to live keys).
-        Only a service token whose name is the subscription's `provider` (`stripe`, or `stripe-service`, for `stripe`).
+        Only a service token whose name is the subscription's `provider` (`stripe`, or `stripe-service`, for `stripe`; or a
+        name given it in BILLING_PROVIDER_SERVICES).
         It ends at once: `status: canceled`, `ended_reason` the reason. Nothing is invoiced, no withdrawal is weighed and
         no refund is recorded as due: the provider collected. Event `SubscriptionReleasedByProvider`. A later provider
         report does not bring it back. Takes the close's lock.
@@ -591,9 +592,9 @@ paths:
                     type: array
                     items: { type: string }
                     description: The events recorded — empty when nothing differed
-        "403": { description: "Not a service token — only a payment provider's service reports its state; no permission names it" }
+        "403": { description: "Not the service of the provider that collects it (1.6.0): a service named after the subscription's `provider`, or before the first link after the reported one, which must be a provider billing knows (`stripe`). Names: `stripe`, `stripe-service`, or one in BILLING_PROVIDER_SERVICES. People, keys and other services are refused; no permission names it" }
         "404": { description: No such subscription }
-        "409": { description: "not_provider_collected · provider_ref_mismatch · already_canceled · conflict (retry)" }
+        "409": { description: "not_provider_collected · provider_mismatch (the report names another provider than the subscription's) · provider_ref_mismatch · already_canceled · conflict (retry). Each write is made at the version the row was read at; a write in between (a release) makes the report read again and decide again" }
         "422": { description: plan_not_found — the provider names a plan code this org does not have }
 
   /subscriptions/{ref}/rating:

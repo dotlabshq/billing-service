@@ -287,7 +287,10 @@ reports back, it never creates one.
   opens the checkout for it and, on Stripe's webhooks, calls
   `PUT /api/subscriptions/:ref/provider` with the whole current state (linked,
   plan, period, cancel-at-period-end, `active` ⇄ `past_due`, `canceled`).
-  Billing records only what differs. The close skips these
+  Billing records only what differs, at the version it read: a write in
+  between (a release) makes the report read again, so it never revives an
+  ended subscription. Only the provider's own service may report (`403`
+  otherwise; `409 provider_mismatch` for a report naming another provider). The close skips these
   (`provider_collected`), and once linked their plan and end change at the
   provider (`409 managed_by_provider` here).
 - **A provider release** (1.6.0). When the provider can no longer see a
@@ -297,7 +300,8 @@ reports back, it never creates one.
   again. The provider's own service then calls
   `POST /api/subscriptions/:ref/release` `{ reason }`:
   - only a service token (`kind: service`) whose name is the subscription's
-    `provider` (`stripe`, or `stripe-service` as the legacy token says it).
+    `provider` (`stripe`, or `stripe-service` as the legacy token says it, or a
+    name in `BILLING_PROVIDER_SERVICES`).
     People, administrators, API tokens, agents, org keys and every other
     service get `403 forbidden`;
   - `reason` from a closed list, today only `provider_mode_switched`
@@ -343,8 +347,9 @@ A read-only credential (a read-only API token, an agent or key with read access)
 A **service token** is a plane caller acting as itself (stripe-service): it is not asked about. It may subscribe and meter
 (`service: true`), it is **refused the price list and the close** with `403 forbidden` naming the permission (they are an
 organization's own decisions, `permit(org, action, { service: false })`), and it alone may report a payment provider's
-state on `PUT /api/subscriptions/:ref/provider`. Only the managing provider's own service may release a subscription
-(`POST /api/subscriptions/:ref/release`). Which services may do what is otherwise not narrowed yet.
+state on `PUT /api/subscriptions/:ref/provider` — and only the service of the provider that collects that subscription
+(1.6.0: before the first link, the provider the report names, which must be one billing knows, `stripe`). Only the managing
+provider's own service may release a subscription (`POST /api/subscriptions/:ref/release`). Which services may do what is otherwise not narrowed yet.
 
 Who is acting is on every event: each emit carries the audit envelope of the request (`auditOf(c, { org_id })`), and the
 event's `actor` is `user:<id>`, `agent:<name>@<handle>`, `machine:<key>@<org>` or `service:<name>`.
@@ -369,6 +374,7 @@ invoice-service 2.0.0.
 | `AUTH_URL` | auth-service's API: accepts `bwt_` API tokens (the exchange) and gives this service its own token to register with |
 | `BILLING_SERVICE_CLIENT_ID` | the name it registers as; default `billing` |
 | `BILLING_SERVICE_CLIENT_SECRET` | its secret at auth-service (`AUTH_SERVICE_CLIENTS`); without it the service cannot register and everybody is refused |
+| `BILLING_PROVIDER_SERVICES` | further service names per payment provider, `stripe:<client id>,…`, when stripe-service's `AUTH_CLIENT_ID` is neither `stripe` nor `stripe-service`; only these report a provider's state or release (1.6.0) |
 | `BILLING_PERMISSION_CACHE_SECONDS` | how long a permission answer is kept; default 15 |
 | `BILLING_SELF_CANCEL_DAYS` | days after the start a member may cancel at once; default 14, 0 never |
 | `BILLING_REFUND_DAYS` | days after the start an immediate cancel waives the fee and records a refund; default 14, 0 never |

@@ -34,6 +34,8 @@ export interface CancelInput { reason: string; at_period_end?: boolean | undefin
 /** Why a provider's own service ends a subscription it manages without a report of its own. A closed list. */
 export const RELEASE_REASONS = ['provider_mode_switched'] as const
 export type ReleaseReason = typeof RELEASE_REASONS[number]
+/** The payment providers billing knows: the only names a provider report may link a subscription to. */
+export const PROVIDERS = ['stripe'] as const
 /** The service a release comes from: its name as the token says it (`stripe`, or `stripe-service`) and its actor. */
 export interface ProviderService { name: string; actor: string }
 /** Whether the caller may `billing.subscription.manage`: not held to the withdrawal window or the toggle limit. */
@@ -267,6 +269,15 @@ export function splitIncluded(included: number, amounts: number[]): number[] {
 }
 
 export type Store = ReturnType<typeof createStore>
+
+/** The operator's further service names per provider, `BILLING_PROVIDER_SERVICES=stripe:stripe-prod,stripe:other`. Read when asked. */
+export function extraProviderServices(provider: string, env: NodeJS.ProcessEnv = process.env): string[] {
+  return (env['BILLING_PROVIDER_SERVICES'] ?? '').split(',').map((e) => e.trim().split(':'))
+    .filter((p) => p.length === 2 && p[0] === provider && !!p[1]).map((p) => p[1]!)
+}
+
+/** A write that lost to another one made since the row was read. */
+class Conflict extends Error {}
 
 export function createStore(fb: FoldBase, policy: CancelPolicy = DEFAULT_POLICY) {
   const scoped = (org_id: string) => {
@@ -777,8 +788,13 @@ export function createStore(fb: FoldBase, policy: CancelPolicy = DEFAULT_POLICY)
     return (await getSubscription(org_id, row.id))!
   }
 
-  /** Whether a service is the provider's own: `stripe` for provider `stripe`, also when it signs as `stripe-service`. */
-  const isProvidersService = (provider: string, name: string): boolean => !!provider && (name === provider || name === `${provider}-service`)
+  /**
+   * Whether a service is the provider's own: `stripe` for provider `stripe`, also when it signs as `stripe-service`, and
+   * any further name the operator gives it in `BILLING_PROVIDER_SERVICES` (`stripe:<client id>,…`) when its client id is
+   * something else.
+   */
+  const isProvidersService = (provider: string, name: string): boolean => !!provider && !!name
+    && (name === provider || name === `${provider}-service` || extraProviderServices(provider).includes(name))
   /**
    * The provider's own service ends a subscription it manages without a report: the provider can no longer see it
    * (`provider_mode_switched`). It ends at once. Nothing is invoiced, no withdrawal is weighed and nothing is recorded as
@@ -1007,11 +1023,37 @@ export function createStore(fb: FoldBase, policy: CancelPolicy = DEFAULT_POLICY)
    * cancel-at-period-end, status), so a redelivered or out-of-order webhook
    * that carries the same state writes nothing.
    */
-  async function reconcileProvider(org_id: string, ref: string, state: ProviderSubscriptionState, audit: Audit): Promise<{ subscription: Subscription; changed: string[] }> {
-    const row = await subRowByRef(org_id, ref); if (!row) throw new StoreError(404, 'not_found', `Subscription not found: ${ref}`)
-    if ((row.collection ?? 'invoice') !== 'provider') {
+  async function reconcileProvider(org_id: string, ref: string, state: ProviderSubscriptionState, service: ProviderService, audit: Audit): Promise<{ subscription: Subscription; changed: string[] }> {
+    const found = await subRowByRef(org_id, ref); if (!found) throw new StoreError(404, 'not_found', `Subscription not found: ${ref}`)
+    // Only the service of the provider that manages it reports on it. Before the first link that is the provider the
+    // report names, which must be one billing knows: any other realm service could otherwise end it by saying `canceled`.
+    const provider = found.provider || state.provider
+    if (!(PROVIDERS as readonly string[]).includes(provider) || !isProvidersService(provider, service.name)) {
+      throw new StoreError(403, 'forbidden', `Only the service of ${provider || 'the provider that manages it'} reports on this subscription`)
+    }
+    if (state.provider !== provider) {
+      throw new StoreError(409, 'provider_mismatch', `Subscription is collected by ${provider}, not ${state.provider}`)
+    }
+    if ((found.collection ?? 'invoice') !== 'provider') {
       throw new StoreError(409, 'not_provider_collected', 'This subscription is collected by invoice, not by a payment provider')
     }
+    // Every write is made at the version the row was read at, so nothing written in between (a release, another report)
+    // is written over: a conflict reads the row again and decides again, an ended one included.
+    const changed: string[] = []
+    const wasIncomplete = statusOf(found) === 'incomplete'
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await reconcileOnce(org_id, found.id, state, wasIncomplete, changed, audit)
+      } catch (e) {
+        if (!(e instanceof Conflict) || attempt >= 3) throw e instanceof Conflict ? new StoreError(409, 'conflict', 'Subscription changed concurrently — retry') : e
+      }
+    }
+  }
+  /** One pass of a report: read the version, then the row, and write what differs at that version. */
+  async function reconcileOnce(org_id: string, id: string, state: ProviderSubscriptionState, wasIncomplete: boolean, changed: string[], audit: Audit): Promise<{ subscription: Subscription; changed: string[] }> {
+    const { subscriptions, version } = scoped(org_id)
+    let at_version = await version(id) // read before the row: a change in between makes the first write conflict
+    const row = (await subRowByRef(org_id, id))!
     if (row.provider_ref && row.provider_ref !== state.provider_ref) {
       throw new StoreError(409, 'provider_ref_mismatch', `Subscription is linked to ${row.provider_ref}, not ${state.provider_ref}`)
     }
@@ -1019,17 +1061,16 @@ export function createStore(fb: FoldBase, policy: CancelPolicy = DEFAULT_POLICY)
     if (current === 'canceled') {
       // An ended subscription does not come back; a provider that says it is
       // still canceled is only repeating itself.
-      if (state.status === 'canceled') return { subscription: (await getSubscription(org_id, row.id))!, changed: [] }
+      if (state.status === 'canceled') return { subscription: (await getSubscription(org_id, row.id))!, changed }
       throw new StoreError(409, 'already_canceled', 'Subscription is canceled; a new one has to be opened')
     }
 
-    const { subscriptions, version } = scoped(org_id)
-    const changed: string[] = []
     const emit = async (type: string, payload: Record<string, unknown>) => {
-      await subscriptions.emit(row.id, await version(row.id), type as never, { ...payload, at: Date.now() } as never, audit).catch((e: unknown) => {
-        if (e instanceof FoldBaseError && e.status === 409) throw new StoreError(409, 'conflict', 'Subscription changed concurrently — retry')
+      await subscriptions.emit(row.id, at_version, type as never, { ...payload, at: Date.now() } as never, audit).catch((e: unknown) => {
+        if (e instanceof FoldBaseError && e.status === 409) throw new Conflict()
         throw e
       })
+      at_version += 1
       changed.push(type)
     }
 
@@ -1051,7 +1092,7 @@ export function createStore(fb: FoldBase, policy: CancelPolicy = DEFAULT_POLICY)
       await emit('SubscriptionStatusChanged', { status: state.status })
     }
     // The first payment of an upgrade ends the free plan it upgrades from.
-    if (current === 'incomplete' && state.status !== 'canceled') {
+    if (wasIncomplete && state.status !== 'canceled') {
       for (const other of await liveRowsOf(org_id, row.customer_id)) {
         if (other.id === row.id || !(await onFreePlan(org_id, other))) continue
         await subscriptions.emit(other.id, await version(other.id), 'SubscriptionCanceled', { reason: 'upgraded', at: Date.now() }, audit)

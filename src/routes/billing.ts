@@ -152,8 +152,10 @@ export function billingRouter(store: Store, orgBaseUrl: string, customersBaseUrl
   // The provider path: what a payment provider reports about a subscription it collects. Only a plane service
   // (stripe-service, from a verified Stripe webhook) may say "the customer paid" — a person or an org's integration
   // saying it would be a free subscription. No permission names it: it is a service's, or nobody's.
+  // Which service, the store decides: only the one of the provider that collects the subscription (1.6.0).
   const providerOnly: MiddlewareHandler = async (c, next) =>
-    c.get('org_role') === 'service' ? next() : c.json({ error: 'forbidden', message: 'Only a payment provider service reports provider state' }, 403)
+    (c.get('principal') as { kind?: string } | undefined)?.kind === 'service' && c.get('org_role') === 'service'
+      ? next() : c.json({ error: 'forbidden', message: 'Only a payment provider service reports provider state' }, 403)
 
   // A service's own identity, nothing acting for anyone: an org key says `type: service` too, but is a `machine`.
   const serviceOnly: MiddlewareHandler = async (c, next) =>
@@ -313,7 +315,8 @@ export function billingRouter(store: Store, orgBaseUrl: string, customersBaseUrl
     return c.json({ subscription })
   })
   app.put('/subscriptions/:ref/provider', providerOnly, body(ProviderState), async (c) => {
-    const r = await store.reconcileProvider(orgOf(c), c.req.param('ref'), c.req.valid('json'), auditOf(c, { org_id: orgOf(c) })).catch(fail)
+    const p = c.get('principal') as { id: string; actor: string }
+    const r = await store.reconcileProvider(orgOf(c), c.req.param('ref'), c.req.valid('json'), { name: p.id, actor: p.actor }, auditOf(c, { org_id: orgOf(c) })).catch(fail)
     return c.json(r)
   })
 

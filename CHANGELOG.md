@@ -18,6 +18,23 @@ subscription as still live.
 - Event `SubscriptionReleasedByProvider { reason, provider, provider_ref, by, at }` (`by`: the service's actor).
 - Client `releaseSubscription(ref, reason)` and type `ReleaseReason`. No MCP tool and no CLI command: a service-only route.
 
+### Fixed
+- **A provider report racing a release no longer revives the subscription.** `PUT /subscriptions/:ref/provider` read the
+  row once and wrote each event at a freshly read version, so a release committed in between was followed by
+  `SubscriptionPeriodRolled` / `SubscriptionStatusChanged`, un-canceling it. Each write is now made at the version read
+  before the row; a conflict reads the row again and decides again (`409 already_canceled` for an ended one; `409
+  conflict` after 3 tries).
+
+### Changed
+- **Only the provider's own service reports its state.** `PUT /subscriptions/:ref/provider` took any service token, so
+  any realm service could end a provider-linked subscription by reporting `canceled`. The caller must now be the service
+  of the subscription's `provider` (`stripe` or `stripe-service`); before the first link, of the provider the report
+  names, which must be one billing knows (`stripe`). Otherwise `403 forbidden`, nothing written. A report naming another
+  provider than the linked one is `409 provider_mismatch`. stripe-service's reports and checkout link pass unchanged.
+- `BILLING_PROVIDER_SERVICES` (`stripe:<client id>,…`): further names for a provider's service, for a stripe-service whose
+  `AUTH_CLIENT_ID` is neither `stripe` nor `stripe-service`. **Set it before deploying 1.6.0 if that is so**, or its reports
+  are refused. Applies to the release too.
+
 ### Unchanged
 - A provider's later report for a released subscription does not revive it (`409 already_canceled`; a `canceled` report
   writes nothing). The customer may be subscribed again.
