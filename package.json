@@ -1,6 +1,6 @@
 {
   "name": "@dotlabshq/billing-service",
-  "version": "1.6.0",
+  "version": "1.6.1",
   "private": true,
   "type": "module",
   "main": "./dist/index.js",
@@ -24,10 +24,10 @@
   },
   "devDependencies": {
     "@baseworks/tsconfig": "workspace:*",
-    "@hono/node-server": "^1.19.14",
+    "@hono/node-server": "^1.19.19",
     "@hono/zod-validator": "^0.4.3",
     "@types/node": "^22.20.0",
-    "hono": "^4.12.27",
+    "hono": "^4.13.24",
     "tsup": "^8.5.1",
     "tsx": "^4.22.5",
     "typescript": "^5.9.3",
