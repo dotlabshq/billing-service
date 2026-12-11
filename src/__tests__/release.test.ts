@@ -7,9 +7,8 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import { FoldBase } from '@baseworks/foldbase'
 import { createApp } from '../app.js'
-import { signHs256Jwt } from '@baseworks/auth/jwt'
 import {
-  JWT_SECRET, bootTestFoldBase, fakeOrgService, invoicesRaised, makeServiceToken, makeTestApp, makeToken, newOrgId, type TestFoldBase,
+  realm, bootTestFoldBase, fakeOrgService, invoicesRaised, makeServiceToken, makeTestApp, makeToken, newOrgId, type TestFoldBase,
 } from './setup.js'
 
 type App = Awaited<ReturnType<typeof makeTestApp>>
@@ -28,7 +27,7 @@ const CUSTOMER = { id: 'cus_1', name: 'Acme GmbH' }
 const T0 = 1_760_000_000_000
 const T1 = T0 + 30 * 86_400_000
 const stripe = { token: makeServiceToken('stripe-service') }
-const sign = (claims: Record<string, unknown>) => signHs256Jwt(claims as never, JWT_SECRET, 3600)
+const sign = (claims: Record<string, unknown>) => realm.sign(claims, 3600)
 const json = <T>(res: Response) => res.json() as Promise<T>
 const raw = () => new FoldBase({ baseUrl: fb.base, token: fb.svcToken, tenant: orgId }).withAuth({ uid: 'billing-service', role: 'admin' })
 const events = async () => (await raw().readAll({ limit: 100_000 })) as unknown as Ev[]

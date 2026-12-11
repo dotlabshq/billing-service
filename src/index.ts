@@ -3,14 +3,14 @@ import { Hono } from 'hono'
 import { logger } from 'hono/logger'
 import type { Redis } from 'ioredis'
 import { createEnv } from '@baseworks/sdk'
-import { createApp, registerDefinitions } from './app.js'
+import { createApp } from './app.js'
 import { openLockCache } from './lib/cache.js'
 import { orgAccess, registerWithOrg } from './lib/org.js'
+import { billingFoldbase, registerDefinitionsWithRetry } from './lib/foldbase.js'
 import { cancelPolicy } from './lib/policy.js'
+import { readiness } from './lib/ready.js'
 
 const env = createEnv()
-const fb = env.service('foldbase')
-await registerDefinitions(fb)
 
 function resolveBase(name: string, gatewayPath: string): string {
   const N = name.toUpperCase()
@@ -34,8 +34,15 @@ root.use('*', logger())
 // What a person may do here is org-service's to say. This service tells it what its actions ask for, in the
 // background: it does not wait and does not fail without it, and until it succeeds people are refused.
 const org = orgAccess(orgBaseUrl)
+// foldbase: a fixed FOLDBASE_TOKEN (deprecated) or, without one, a token from
+// auth for audience `foldbase`, on the same credential as `org` (ADR 0013).
+const { fb } = billingFoldbase(org.tokens)
+// In the background, like the registration with org: auth or foldbase may not be up yet. Until it has
+// worked the API answers 503 not_ready (Retry-After) and /readyz says so; /healthz stays 200.
+const ready = readiness({ service: 'billing-service', waiting_for: 'its projections are not registered with foldbase yet' })
+void registerDefinitionsWithRetry(fb, { ready })
 const policy = cancelPolicy((name) => env.var(name))
-root.route('/', createApp(fb, { orgBaseUrl, customersBaseUrl, invoiceBaseUrl, kv, org, policy }))
+root.route('/', createApp(fb, { orgBaseUrl, customersBaseUrl, invoiceBaseUrl, kv, org, policy, ready }))
 void registerWithOrg(org)
 
 const port = Number(env.var('PORT') ?? 3000)

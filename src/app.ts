@@ -5,6 +5,7 @@ import type { Redis } from 'ioredis'
 import type { FoldBase } from '@baseworks/foldbase'
 import { PROJECTIONS, POLICIES } from '@baseworks/billing/projections'
 import { billingRouter } from './routes/billing.js'
+import { alwaysReady, type Readiness } from './lib/ready.js'
 import { orgAccess, type OrgAccess } from './lib/org.js'
 import { DEFAULT_POLICY, type CancelPolicy } from './lib/policy.js'
 import { StoreError, createStore } from './store.js'
@@ -38,6 +39,8 @@ export interface AppDeps {
   org?: OrgAccess
   /** The operator's cancel rules; the defaults when absent. */
   policy?: CancelPolicy
+  /** Whether the projections are registered yet (index.ts); without one, the caller registered them before building the app. */
+  ready?: Readiness
 }
 
 /** billing-service = the usage-based billing product core (metrics, plans,
@@ -56,8 +59,12 @@ const onError = (err: Error, c: Context) => {
 export function createApp(fb: FoldBase, deps: AppDeps): Hono {
   const store = createStore(fb, deps.policy ?? DEFAULT_POLICY)
   const org = deps.org ?? orgAccess(deps.orgBaseUrl)
+  // Without one, the caller registered the projections before building the app.
+  const ready = deps.ready ?? alwaysReady('billing-service')
   const app = new Hono()
-  app.get('/healthz', (c) => c.json({ ok: true, service: 'billing-service' }))
+  // Liveness: 200 while the process runs, and whether it is ready yet. Readiness: /readyz, 503 until ready.
+  app.get('/healthz', (c) => c.json({ ok: true, service: 'billing-service', ready: ready.ready }))
+  app.get('/readyz', (c) => ready.readyz(c))
 
   // The mounts (workspace ADR 0003):
   //
@@ -94,7 +101,7 @@ export function createApp(fb: FoldBase, deps: AppDeps): Hono {
     }
   }
 
-  const router = billingRouter(store, deps.orgBaseUrl, deps.customersBaseUrl, deps.invoiceBaseUrl, deps.kv ?? null, org)
+  const router = billingRouter(store, deps.orgBaseUrl, deps.customersBaseUrl, deps.invoiceBaseUrl, deps.kv ?? null, org, ready)
 
   const api = new Hono()
   api.get('/.well-known/service', manifest)

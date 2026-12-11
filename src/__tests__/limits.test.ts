@@ -5,8 +5,7 @@
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import { FoldBase } from '@baseworks/foldbase'
-import { signHs256Jwt } from '@baseworks/auth/jwt'
-import { JWT_SECRET, bootTestFoldBase, fakeOrgService, makeServiceToken, makeTestApp, makeToken, newOrgId, type TestFoldBase } from './setup.js'
+import { realm, bootTestFoldBase, fakeOrgService, makeServiceToken, makeTestApp, makeToken, newOrgId, type TestFoldBase } from './setup.js'
 
 type App = Awaited<ReturnType<typeof makeTestApp>>
 let fb: TestFoldBase
@@ -188,7 +187,7 @@ describe('events', () => {
 
 // ── who may write them ───────────────────────────────────────────────────────
 
-const sign = (claims: Record<string, unknown>) => signHs256Jwt(claims as never, JWT_SECRET, 3600)
+const sign = (claims: Record<string, unknown>) => realm.sign(claims, 3600)
 const call = (method: string, path: string, token: string, body?: unknown) => app.app.fetch(new Request(`http://localhost${path}`, {
   method, headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', 'X-Org-Id': orgId, 'X-Request-Id': 'req-limits-1' }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
 }))

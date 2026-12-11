@@ -8,6 +8,7 @@ import { createInvoiceClient, InvoiceError } from '@baseworks/invoice'
 import { auditOf, requireAuth } from '../lib/auth.js'
 import { acquireLock } from '../lib/lock.js'
 import { may, permit, type OrgAccess } from '../lib/org.js'
+import { alwaysReady, type Readiness } from '../lib/ready.js'
 import { invoiceRaiser } from '../lib/invoicer.js'
 import { StoreError, pageOfList, type Store, type Invoicer, type FoundInvoice, type PageInput } from '../store.js'
 
@@ -126,8 +127,10 @@ function fail(err: unknown): never {
  * and takes an optional Redis lock. Both are called with the REALM token of the request (never the raw
  * `Authorization` header: an API token must not travel past the first service). `*BaseUrl` + `kv` are injected.
  */
-export function billingRouter(store: Store, orgBaseUrl: string, customersBaseUrl: string, invoiceBaseUrl: string, kv: Redis | null, org: OrgAccess) {
+export function billingRouter(store: Store, orgBaseUrl: string, customersBaseUrl: string, invoiceBaseUrl: string, kv: Redis | null, org: OrgAccess, ready: Readiness = alwaysReady('billing-service')) {
   const app = new Hono()
+  // Every route here reads or writes foldbase: until the projections are registered, 503 not_ready (never a 500).
+  app.use('*', ready.gate())
   app.use('*', requireAuth)
   // Which org this request is for: `X-Org-Id` resolved through the PDP to the canonical id, membership checked, a
   // narrowed token held to its org — the middleware every service in the realm uses (@baseworks/org/hono). It also

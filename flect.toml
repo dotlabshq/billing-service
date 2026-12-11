@@ -8,3 +8,19 @@ image = "ghcr.io/dotlabshq/billing-service:0.1.0"
 [env]
 # FOLDBASE_SERVICE_URL, ORG_SERVICE_URL — injected. (CUSTOMERS_/INVOICE_SERVICE_URL
 # added when subscriptions + period-close land.)
+# FOLDBASE_TOKEN — DEPRECATED (1.7.0, removed in the next major): a fixed foldbase token. Unset, billing asks
+#   auth-service for a token for audience `foldbase` with its credential below (auth:
+#   AUTH_SERVICE_AUDIENCES=foldbase=…,billing; foldbase 0.6.0 with FOLDBASE_JWKS_URI). Set, it is used as before and
+#   the boot logs a deprecation line.
+# JWT_SECRET is not read (ES256 only). One credential at auth, for registering with org-service and its foldbase token:
+#   AUTH_URL, BILLING_SERVICE_CLIENT_ID (default billing), and
+#   SERVICE_PRIVATE_KEY — (1.7.0) its key pair's private half (method B; `keygen service billing` in auth-service;
+#     the public half goes in auth's AUTH_SERVICE_KEYS). Needs AUTH_ISSUER. Set, the secret is not used.
+#   BILLING_SERVICE_CLIENT_SECRET — else, its secret at auth-service (`billing:<secret>` in AUTH_SERVICE_CLIENTS there).
+# Service callers (1.7.0, ADR 0013 D6): BILLING_ACTIONS names who may call each action as themselves (`product`, the
+#   realm's product backend: read, subscribe; `stripe`: subscribe). A product calls as `product` only when mapped:
+#   SERVICE_CALLERS=product:<its client id> (driptab: product:driptab).
+#   SERVICE_CALLERS — `<name>:<client id>,…` when a caller's client id is neither its name nor `<name>-service`.
+#   ENFORCE_SERVICE_ACTIONS — `1` refuses an unlisted service call (403); unset logs `service_call_not_listed`.
+#   BILLING_PROVIDER_SERVICES — unchanged and separate: `stripe:<client id>` for the provider routes (report, release).
+# /healthz is liveness (200, with `ready`); /readyz (1.7.0) is 503 until the projections are registered.

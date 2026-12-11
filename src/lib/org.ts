@@ -1,6 +1,7 @@
 import type { Context, MiddlewareHandler } from 'hono'
-import { signHs256Jwt } from '@baseworks/auth/jwt'
 import { credentialKey } from '@baseworks/auth/principal'
+import { serviceCallers, serviceNotAllowed } from '@baseworks/auth/service-callers'
+import { serviceIdentity, type ServiceTokens } from '@baseworks/auth/service-token'
 import { can, type PermissionSet } from '@baseworks/core/permissions'
 import { createOrgClient, permissionReader } from '@baseworks/org'
 
@@ -17,21 +18,58 @@ import { createOrgClient, permissionReader } from '@baseworks/org'
  * permissions, so a person is refused everything. Closed, not open.
  *
  *   ORG_SERVICE_URL                  org-service's own address (not a gateway's)
- *   AUTH_URL                         auth-service's API, for this service's own token
- *   BILLING_SERVICE_CLIENT_ID      default `billing`: the name it registers as
- *   BILLING_SERVICE_CLIENT_SECRET  its secret at auth-service (AUTH_SERVICE_CLIENTS)
+ *   AUTH_URL                         auth-service's API, for this service's own tokens
+ *   BILLING_SERVICE_CLIENT_ID      default `billing`: the name it registers as, its client id at auth
+ *   SERVICE_PRIVATE_KEY            its key pair's private half (method B, ADR 0013 D4); with it the
+ *                                  secret below is not used. Needs AUTH_ISSUER.
+ *   BILLING_SERVICE_CLIENT_SECRET  its secret at auth-service (method A, AUTH_SERVICE_CLIENTS)
  *   BILLING_PERMISSION_CACHE_SECONDS  how long an answer is kept; default 15
+ *
+ * A service calling as itself is checked against `BILLING_ACTIONS[action].services`
+ * here, with no question to org-service (ADR 0013 D6); see `permit()`.
+ *
+ *   SERVICE_CALLERS            `<name>:<client id>,…` when a caller's client id in this realm is not its
+ *                              name (or `<name>-service`), and `product:<client id>` for the realm's
+ *                              product backend; shared name, the same value in every service
+ *   ENFORCE_SERVICE_ACTIONS    `1`: refuse a service call the manifest does not list (403). Unset (1.7.0's
+ *                              default): allow it and log `service_call_not_listed`
+ *
+ * The provider routes (`PUT /subscriptions/:ref/provider`, `POST …/release`) are
+ * not actions of the manifest and not gated here: only the service of the
+ * provider that collects the subscription may call them, by its name or
+ * `BILLING_PROVIDER_SERVICES=stripe:<client id>` (store.ts), unchanged.
  */
 
 /** The app billing-service is, to org-service's decision point. */
 export const BILLING_APP = 'billing'
 
-/** What each action asks for. Registered at boot; org-service decides with it. */
+/**
+ * What each action asks for. Registered at boot; org-service decides with it for
+ * people. `services` names who may call the action as themselves (ADR 0013 D6),
+ * and this service decides that locally (`permit()`); found in the callers' code
+ * on 2026-12-11:
+ *
+ * - stripe (stripe-service, `webhook.ts`): ends a subscription whose checkout
+ *   expired unpaid (`POST /subscriptions/:ref/cancel`). Its provider reports and
+ *   releases go to the provider routes, which are not manifest actions.
+ * - `product`: the realm's product backend, a role and not a name. billing
+ *   serves every product, so no product is named here; the realm maps the role
+ *   to its clients, `SERVICE_CALLERS=product:driptab` (several: repeat the
+ *   entry), and without a mapping it matches nobody. Today: driptab's api acting
+ *   as itself for its billing page and shops (`apps/api/src/app.ts`): reads the
+ *   plans and the customer's subscriptions, subscribes, changes the plan,
+ *   cancels and resumes. Its token also reaches billing through stripe-service,
+ *   which reads the subscription a checkout or a plan change names with the
+ *   caller's own token (`routes/stripe.ts`).
+ *
+ * A product's organization key is a `machine`, not a service: org-service
+ * answers for it as before.
+ */
 export const BILLING_ACTIONS = {
   // Reading the price list, subscriptions, usage and ratings.
-  'billing.read': { min_role: 'viewer', access: 'read' },
+  'billing.read': { min_role: 'viewer', access: 'read', services: ['product'] },
   // Subscribing a customer, changing a plan, canceling: what an integration does for the seller day to day.
-  'billing.subscribe': { min_role: 'member', access: 'write' },
+  'billing.subscribe': { min_role: 'member', access: 'write', services: ['stripe', 'product'] },
   // Recording usage against a subscription (metering).
   'billing.meter': { min_role: 'member', access: 'write' },
   // The price list: metrics and plans. The seller's own decision, so an administrator's.
@@ -57,8 +95,10 @@ export interface OrgAccess {
   permissions(bearer: string, org_id: string, credential: string): Promise<PermissionSet>
   /** Tell org-service what the actions ask for. Throws when it is refused. */
   register(): Promise<void>
-  /** This service's own identity token, for the calls it makes as itself (registering with org and webhooks). */
+  /** This service's own realm token, for the calls it makes as itself (registering with org). null: no identity configured. */
   ownToken(): Promise<string | null>
+  /** Its one credential at auth (ADR 0013 D5), shared with the foldbase token source; null when none is configured. */
+  tokens: ServiceTokens | null
 }
 
 type Env = Record<string, string | undefined>
@@ -67,26 +107,12 @@ export function orgAccess(baseUrl: string, env: Env = process.env, fetchImpl?: t
   const ttl = Number(env['BILLING_PERMISSION_CACHE_SECONDS'] ?? 15)
   const remembered = permissionReader({ ttl_seconds: Number.isFinite(ttl) ? ttl : 15 })
   const client = (token: string) => createOrgClient({ base_url: baseUrl, token, ...(fetchImpl ? { fetch: fetchImpl } : {}) })
-  const doFetch = (...a: Parameters<typeof fetch>) => (fetchImpl ?? globalThis.fetch)(...a)
+  // One credential, any audience: the realm token here, the foldbase one in index.ts.
+  const tokens = billingIdentity(env, fetchImpl)
 
   /** This service's own identity, for the one call it makes as itself. */
   async function ownToken(): Promise<string | null> {
-    const id = env['BILLING_SERVICE_CLIENT_ID'] ?? BILLING_APP
-    const authUrl = (env['AUTH_URL'] ?? '').replace(/\/+$/, '')
-    const secret = env['BILLING_SERVICE_CLIENT_SECRET']
-    if (authUrl && secret) {
-      const res = await doFetch(`${authUrl}/service-token`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ client_id: id, client_secret: secret, expires_in: 300 }),
-      })
-      const data = (await res.json().catch(() => ({}))) as { token?: string }
-      return res.status === 200 && data.token ? data.token : null
-    }
-    // A realm still on the shared secret signs for itself, as every service
-    // there does. It is the legacy path and proves nothing between services.
-    const shared = env['JWT_SECRET']
-    return shared ? signHs256Jwt({ sub: id, type: 'service' }, shared, 300) : null
+    return tokens ? tokens() : null
   }
 
   return {
@@ -104,8 +130,27 @@ export function orgAccess(baseUrl: string, env: Env = process.env, fetchImpl?: t
       } as never)
     },
     ownToken,
+    tokens,
   }
 }
+
+/**
+ * billing's identity at auth: `SERVICE_PRIVATE_KEY` (a key pair) when set, else
+ * `BILLING_SERVICE_CLIENT_SECRET`; null with neither, or without `AUTH_URL`.
+ */
+export function billingIdentity(env: Env = process.env, fetchImpl?: typeof fetch): ServiceTokens | null {
+  return serviceIdentity({
+    client_id: env['BILLING_SERVICE_CLIENT_ID'] || BILLING_APP,
+    client_secret: env['BILLING_SERVICE_CLIENT_SECRET'],
+    env,
+    expires_in: 300,
+    ...(fetchImpl ? { fetch: fetchImpl } : {}),
+  })
+}
+
+/** Which services may call which action as themselves: `BILLING_ACTIONS[…].services`, decided here. */
+export const billingServiceCallers = (env: Env = process.env, log?: (line: string) => void) =>
+  serviceCallers({ service: BILLING_APP, actions: BILLING_ACTIONS, env, ...(log ? { log } : {}) })
 
 /** What the request's credential may do in its organization. The memory is the credential's, not the person's. */
 function permissionsOf(org: OrgAccess, c: Context): Promise<PermissionSet> {
@@ -125,20 +170,29 @@ export async function may(org: OrgAccess, c: Context, action: BillingAction): Pr
  * The gate on one route: may this caller do `action` in the request's
  * organization? Runs after `requireAuth` and `requireOrg`.
  *
- * A service token is a plane caller acting as itself: `requireOrg` already let
- * it through without a membership, and there is no person to ask about, so it
- * passes the actions an integration takes (`service: true`, the default).
- * Setting prices and closing periods are the seller's own decisions: those
- * routes say `service: false` and a service token is refused there. Which
- * services may do what is otherwise not narrowed yet.
+ * A service token is a plane caller acting as itself: `requireOrg` let it
+ * through without a membership, and there is no person to ask org-service
+ * about. Setting prices and closing periods are the seller's own decisions:
+ * those routes say `service: false` and a service token is refused there, as
+ * before. Elsewhere it may do `action` only if `BILLING_ACTIONS[action].services`
+ * names it (ADR 0013 D6), checked here from the constant. In 1.7.0 a call the
+ * list does not name is still allowed and logged (`service_call_not_listed`);
+ * `ENFORCE_SERVICE_ACTIONS=1` refuses it with 403 `service_not_allowed`.
  */
-export function permit(org: OrgAccess, action: BillingAction, opts: { service?: boolean } = {}): MiddlewareHandler {
+export function permit(org: OrgAccess, action: BillingAction, opts: { service?: boolean; callers?: ReturnType<typeof billingServiceCallers> } = {}): MiddlewareHandler {
+  const callers = opts.callers ?? billingServiceCallers()
   return async (c, next) => {
     if (c.get('org_role') === 'service') {
       if (opts.service === false) {
         return c.json({ error: 'forbidden', message: `${action} is an organization's decision, not a service's`, permission: action }, 403)
       }
-      return next()
+      const decision = callers.check({
+        caller: (c.get('principal') as { id: string }).id,
+        action,
+        route: `${c.req.method} ${c.req.path}`,
+        org_id: c.get('org_id'),
+      })
+      return decision.allowed ? next() : c.json(serviceNotAllowed(action), 403)
     }
     let set: PermissionSet
     try {

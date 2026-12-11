@@ -43,7 +43,8 @@ The mounts follow the workspace ADR 0003:
 | Mount | What |
 |---|---|
 | `/api` | The API, discovery (`/api/.well-known/service`) and the contract (`/api/openapi.yaml`). A gateway publishes it at `/v1/billing`, replacing that prefix with `/api`. |
-| `/healthz` | Liveness, at the root only. |
+| `/healthz` | Liveness, at the root only: 200 while the process runs; `ready: true\|false` (1.7.0). |
+| `/readyz` | Readiness (1.7.0), at the root only: 200 once the projections are registered with foldbase, else `503 not_ready` with `Retry-After`. Until then the API answers the same 503. |
 | `/ui`, `/_` | Not mounted: this service has no pages and no service-to-service routes yet. |
 | `/` and `/v1` | **Legacy aliases** of the same routes, with the same gates, for callers that predate `/api` (stripe-service through the published client, a gateway that strips `/v1/billing` without adding `/api`). They go once every caller names `/api`. |
 
@@ -344,12 +345,37 @@ the same person's session, read-only token and agent get different answers.
 
 A read-only credential (a read-only API token, an agent or key with read access) can read and never write.
 
-A **service token** is a plane caller acting as itself (stripe-service): it is not asked about. It may subscribe and meter
-(`service: true`), it is **refused the price list and the close** with `403 forbidden` naming the permission (they are an
+A **service token** is a realm caller acting as itself: org-service is not asked about it. It is **refused the price list and the close** with `403 forbidden` naming the permission (they are an
 organization's own decisions, `permit(org, action, { service: false })`), and it alone may report a payment provider's
 state on `PUT /api/subscriptions/:ref/provider` — and only the service of the provider that collects that subscription
 (1.6.0: before the first link, the provider the report names, which must be one billing knows, `stripe`). Only the managing
-provider's own service may release a subscription (`POST /api/subscriptions/:ref/release`). Which services may do what is otherwise not narrowed yet.
+provider's own service may release a subscription (`POST /api/subscriptions/:ref/release`).
+
+Elsewhere (1.7.0, workspace ADR 0013 D6) billing checks a service against its own manifest,
+`BILLING_ACTIONS[action].services`, locally (`@baseworks/auth/service-callers`):
+
+| Action | Services that may call it as themselves | Why (the callers' code, 2026-12-11) |
+|---|---|---|
+| `billing.read` | `product` | driptab's billing page and shops read the plans and a customer's subscriptions (`GET /plans`, `GET /subscriptions?customer=`), and its token reaches `GET /subscriptions/:ref` through stripe-service |
+| `billing.subscribe` | `stripe`, `product` | stripe-service ends a subscription whose checkout expired unpaid (`POST /subscriptions/:ref/cancel`, `webhook.ts`); driptab subscribes, changes the plan, cancels and resumes |
+| `billing.meter` | none | no service meters today |
+| `billing.configure`, `billing.close`, `billing.invoice.attach` | none | an organization's own decisions; refused to every service by name, as before |
+| `billing.subscription.manage`, `billing.refund.read` | none | an administrator's |
+
+A name matches the caller's `sub` (its client id at auth) when it is the same, when it is the name with `-service`, or
+when the realm maps it: `SERVICE_CALLERS=<name>:<client id>,…`. **`product`** is a role, not a name: billing serves
+every product, so the realm says which clients are its product backends, `SERVICE_CALLERS=product:driptab` (several:
+repeat the entry); it matches nothing else. **1.7.0 does not refuse**: a service call the list does not name is allowed
+and logged as one JSON line
+`{"level":"warn","event":"service_call_not_listed","service":"billing","caller":…,"action":…,"route":…,"org_id":…,"enforced":false}`,
+so a realm sees its real callers first. `ENFORCE_SERVICE_ACTIONS=1` makes it
+`403 { error: "forbidden", reason: "service_not_allowed", permission }`; the next major refuses by default. A product's
+organization key is a `machine`, not a service: org-service answers for it as before.
+
+**`BILLING_PROVIDER_SERVICES` and `SERVICE_CALLERS` are separate.** The provider routes above are not manifest actions:
+`SERVICE_CALLERS` does not open them, and `BILLING_PROVIDER_SERVICES` opens nothing else. A realm whose stripe-service
+client id is neither `stripe` nor `stripe-service` sets both, to the same id: `BILLING_PROVIDER_SERVICES=stripe:<id>`
+and `SERVICE_CALLERS=stripe:<id>`.
 
 Who is acting is on every event: each emit carries the audit envelope of the request (`auditOf(c, { org_id })`), and the
 event's `actor` is `user:<id>`, `agent:<name>@<handle>`, `machine:<key>@<org>` or `service:<name>`.
@@ -368,13 +394,17 @@ invoice-service 2.0.0.
 | Variable | |
 |---|---|
 | `FOLDBASE_SERVICE_URL` | the shared foldbase |
+| `FOLDBASE_TOKEN` | **deprecated (1.7.0), removed in the next major.** A fixed foldbase token. Set: used as before, and the boot logs one deprecation line. Unset: billing asks auth for a token for audience `foldbase` with its own credential (below), renewed before it ends; auth must list its client in `AUTH_SERVICE_AUDIENCES=foldbase=…,billing` (auth-service 2.9.0 or later) and foldbase must verify through auth's JWKS (`FOLDBASE_JWKS_URI`, foldbase 0.6.0) |
 | `ORG_SERVICE_URL` | org-service's own address (membership, permissions, registration) |
 | `CUSTOMERS_SERVICE_URL` | customers-service (its `/` mount or `/api`) |
 | `INVOICE_SERVICE_URL` | invoice-service (its `/` mount or `/api`) |
 | `AUTH_URL` | auth-service's API: accepts `bwt_` API tokens (the exchange) and gives this service its own token to register with |
 | `BILLING_SERVICE_CLIENT_ID` | the name it registers as; default `billing` |
-| `BILLING_SERVICE_CLIENT_SECRET` | its secret at auth-service (`AUTH_SERVICE_CLIENTS`); without it the service cannot register and everybody is refused |
-| `BILLING_PROVIDER_SERVICES` | further service names per payment provider, `stripe:<client id>,…`, when stripe-service's `AUTH_CLIENT_ID` is neither `stripe` nor `stripe-service`; only these report a provider's state or release (1.6.0) |
+| `SERVICE_PRIVATE_KEY` | (1.7.0) its key pair's private half (method B, workspace ADR 0013 D4): EC P-256, PKCS#8 PEM or base64 of it, from `keygen service billing` in auth-service, whose public half goes in auth's `AUTH_SERVICE_KEYS`. Set, the secret below is not sent. Needs `AUTH_ISSUER` |
+| `BILLING_SERVICE_CLIENT_SECRET` | its secret at auth-service (method A, `AUTH_SERVICE_CLIENTS`); without it or a key pair the service cannot register and everybody is refused. The one credential for registering and its foldbase token |
+| `BILLING_PROVIDER_SERVICES` | further service names per payment provider, `stripe:<client id>,…`, when stripe-service's `AUTH_CLIENT_ID` is neither `stripe` nor `stripe-service`; only these report a provider's state or release (1.6.0). Unchanged in 1.7.0, and separate from `SERVICE_CALLERS` |
+| `SERVICE_CALLERS` | (1.7.0) `<name>:<client id>,…`: `product:<client id>` for the realm's product backend (driptab: `product:driptab`), and a calling service whose client id is neither its name nor `<name>-service`; the same value in every service |
+| `ENFORCE_SERVICE_ACTIONS` | (1.7.0) `1`: refuse a service call `BILLING_ACTIONS` does not list (403). Unset: allow and log `service_call_not_listed` |
 | `BILLING_PERMISSION_CACHE_SECONDS` | how long a permission answer is kept; default 15 |
 | `BILLING_SELF_CANCEL_DAYS` | days after the start a member may cancel at once; default 14, 0 never |
 | `BILLING_REFUND_DAYS` | days after the start an immediate cancel waives the fee and records a refund; default 14, 0 never |
@@ -382,7 +412,6 @@ invoice-service 2.0.0.
 | `BILLING_CANCEL_TOGGLES_PER_PERIOD` | non-admin changes of cancel-at-period-end per period; default 3 |
 | `APP_PUBLIC_URL` | the origin it tells org-service it lives at (optional) |
 | `KV_CACHE_URL` / `BILLING_KV_BINDING` | optional `redis://…` cache for the period-close lock — absent, close still runs (marker idempotency holds), just without the extra guard |
-| `JWT_SECRET` | only in a realm still on the shared secret |
 | `PORT` | default 3000 |
 
 ## Stored events
@@ -407,7 +436,13 @@ the [client README](./clients/ts/README.md). mcp-service has not composed them y
 
 `pnpm test`: the principal matrix (every write route × every kind of principal, refused writes store nothing), the audit
 envelope per kind, old-shaped events beside new ones, the surfaces and permission cache, the source grep, and
-`src/__tests__/e2e/realm.e2e.test.ts`: real auth, iam, org, customers and invoice in one process.
+`src/__tests__/e2e/realm.e2e.test.ts`: real auth, iam, org, customers and invoice in one process. Since 1.7.0 that
+foldbase (the Go binary) verifies through auth's JWKS only (`FOLDBASE_REQUIRE_JWKS=1`; auth is also served on a local
+port for it), and billing has no `FOLDBASE_TOKEN`: it gets its foldbase token from auth, once with its client secret and
+once (a second billing) with a key pair, and foldbase refuses a realm-audience token, a session and an HS256 one. The
+unit suite verifies tokens through a local JWKS (`@baseworks/auth/testing`); its foldbase still runs on its own HS256
+secret (foldbase's standalone mode). `service-callers.test.ts` covers the D6 list, stage 1's log, enforcement, and
+`BILLING_PROVIDER_SERVICES` beside `SERVICE_CALLERS`.
 
 ## Run
 

@@ -39,10 +39,25 @@ info:
     `billing.configure` (metrics and plans), `billing.close`, `billing.invoice.attach`. A credential that
     only reads (a read-only API token, an agent or key with read access) is
     refused the last four with `403 forbidden` and `permission`. A service token
-    may subscribe and meter, is refused the price list and the close, and alone
-    may report a payment provider's state. Until the registration has succeeded
+    is refused the price list and the close, and alone may report a payment
+    provider's state (the provider's own service: `stripe`, `stripe-service`, or
+    one named in BILLING_PROVIDER_SERVICES, unchanged in 1.7.0). Until the registration has succeeded
     everybody is refused; when org-service cannot be asked the answer is
     `502 authz_unavailable`.
+
+    **A service calling as itself** (`type: service`, 1.7.0) is not asked of
+    org-service: each action names the services that may call it (`services` in
+    the manifest: `product`, the realm's product backend mapped by
+    `SERVICE_CALLERS=product:<client id>`, for `billing.read` and
+    `billing.subscribe`; `stripe` for `billing.subscribe`; nobody for the
+    others). Unlisted calls are allowed and logged in 1.7.0; with
+    `ENFORCE_SERVICE_ACTIONS=1` they get 403 `forbidden` with
+    `reason: service_not_allowed` and `permission`. The provider routes are not
+    actions and keep their own rule above.
+
+    **Starting up** (1.7.0): until its projections are registered with foldbase
+    every API route answers 503 `not_ready` with `Retry-After`; `/healthz` stays
+    200 and says `ready`, `/readyz` is 503.
 
     **Every field is snake_case** (workspace ADR 0003). Until 0.4.0 the names
     were camelCase; a request body that still uses them (`customerId`, `planId`,
@@ -76,10 +91,28 @@ paths:
   /healthz:
     get:
       tags: [discovery]
-      summary: Liveness (at the service root, not under /api)
+      summary: Liveness, and whether it is ready (1.7.0; at the service root, not under /api)
       security: []
       responses:
-        "200": { description: ok }
+        "200":
+          description: The process runs
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+                  service: { type: string }
+                  ready: { type: boolean, description: "false until the projections are registered with foldbase" }
+
+  /readyz:
+    get:
+      tags: [discovery]
+      summary: Readiness (1.7.0; at the service root, not under /api)
+      security: []
+      responses:
+        "200": { description: Ready }
+        "503": { description: "Not ready yet: `{ error: not_ready }`, with `Retry-After: 5`" }
 
   /.well-known/service:
     get:

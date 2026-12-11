@@ -2,6 +2,56 @@
 
 billing-service and `@baseworks/billing` are versioned together (one number, both packages).
 
+## 1.7.0
+
+Workspace ADR 0013, step 3, stage 1: no shared secret in billing-service, its foldbase token from auth, and service
+callers named per action. A minor: billing has registered with client credentials since 0.x (every realm on record gives
+it `BILLING_SERVICE_CLIENT_SECRET`: driptab's `infra/realm`); what is deprecated goes in the next major. The client
+`@baseworks/billing` is unchanged (1.6.0).
+
+**Needs:** `@baseworks/auth` 3.0 (realm tokens are verified through `AUTH_JWKS_URI` only); org-service 0.12 or later
+(the manifest now carries `services`). Only without `FOLDBASE_TOKEN`: auth-service 2.9.0 or later listing billing's
+client for the foldbase audience (`AUTH_SERVICE_AUDIENCES=foldbase=…,billing`), and foldbase 0.6.0 verifying through
+auth's JWKS (`FOLDBASE_JWKS_URI`, `FOLDBASE_JWT_ISSUER`). Only with `SERVICE_PRIVATE_KEY`: auth-service 2.10.0 with
+billing's public key in `AUTH_SERVICE_KEYS`.
+
+- **Identity.** `billingIdentity()` (`src/lib/org.ts`) builds the one credential through `serviceIdentity()` of
+  `@baseworks/auth/service-token`: `AUTH_URL`, `BILLING_SERVICE_CLIENT_ID` (default `billing`), and
+  `SERVICE_PRIVATE_KEY` (a key pair, method B; needs `AUTH_ISSUER`) when set, else `BILLING_SERVICE_CLIENT_SECRET`
+  (method A), as before. The same credential registers the actions with org-service and gets the foldbase token. No
+  code reads `JWT_SECRET` (a test checks); the README's "only in a realm still on the shared secret" row is gone.
+  Without an identity the service still starts and everybody is refused until one is given, as before.
+- **foldbase token.** `FOLDBASE_TOKEN` is **deprecated**: set, it is used as before and the boot logs one line saying
+  so. Unset, billing asks auth for a token for audience `foldbase` with the same credential, per request through the
+  foldbase client and renewed before it ends (five minutes at most).
+- **Boot.** The projections are registered with foldbase in the background, retried (1 s doubling to 30 s) until it
+  works, instead of awaited before serving: a realm starts in no fixed order and auth may not be up yet. Until then
+  the API answers `503 { error: "not_ready" }` with `Retry-After: 5`, never a 500. `/healthz` stays 200 (liveness) and
+  adds `ready: true|false`; the new `/readyz` answers 200 when ready and the same 503 before.
+- **Service callers (ADR 0013 D6).** A service calling as itself is no longer passed on every action it was before
+  (`subscribe`, `meter`, `read`, …). Each action in `BILLING_ACTIONS` names who may: `billing.read` names `product`;
+  `billing.subscribe` names `stripe` (ending a subscription whose checkout expired unpaid) and `product`; the others
+  name nobody. `product` is the realm's product backend (today driptab's api acting as itself for its billing page and
+  shops) and matches only what the realm maps to it (`SERVICE_CALLERS=product:driptab`). billing decides it locally,
+  asking nobody. A name matches the caller's client id, the name with `-service`, or a realm mapping
+  `SERVICE_CALLERS=<name>:<client id>,…`. **Stage 1:** a call the list does not name is still allowed, and logged as
+  one JSON line `event: service_call_not_listed` (`caller`, `action`, `route`, `org_id`). `ENFORCE_SERVICE_ACTIONS=1`
+  refuses it: `403 { error: "forbidden", reason: "service_not_allowed", permission }`. The next major refuses by
+  default. The price list, the close and the invoice attach stay refused to every service as before (`service: false`).
+  The manifest sent to org-service carries the same `services`.
+- **`BILLING_PROVIDER_SERVICES` is unchanged.** The provider routes (`PUT /subscriptions/:ref/provider`,
+  `POST /subscriptions/:ref/release`) are not manifest actions and `SERVICE_CALLERS` does not reach them: only the
+  service of the provider that collects the subscription may call them, named `stripe`, `stripe-service`, or as
+  `BILLING_PROVIDER_SERVICES=stripe:<client id>` says, exactly as in 1.6.0. A realm whose stripe client id is neither
+  name sets both: `BILLING_PROVIDER_SERVICES=stripe:<id>` for the provider routes and `SERVICE_CALLERS=stripe:<id>` for
+  `billing.subscribe` (a test checks that a `SERVICE_CALLERS` mapping alone does not open the provider routes).
+- **Removed in the next major** (not now): `FOLDBASE_TOKEN`; allowing an unlisted service call.
+- Tests: tokens are ES256, verified through a local JWKS (`@baseworks/auth/testing`); the realm e2e boots foldbase
+  0.6.0 with `FOLDBASE_REQUIRE_JWKS=1` against the real auth-service and gives billing no `FOLDBASE_TOKEN`: billing
+  reads and writes with a token from auth, once on a client secret and once (a second billing) on a key pair, and
+  foldbase refuses a realm-audience token, a session and an HS256 one. Scenario 7 shows stripe metering usage logged as
+  not listed.
+
 ## 1.6.1
 
 - Security: hono 4.13.24, @hono/node-server 1.19.19; advisories GHSA-h7mg-cq63-vhpq (RegExpRouter skips wildcard middleware), GHSA-4m76-xfj5-7975 (`mount()` bypass), GHSA-46wx-v44x-9hh2, GHSA-4h7h-rv7c-7m2v, GHSA-hxh3-vqpv-xpqv, GHSA-5r4p-p66f-jhc7, GHSA-3gg2-335m-rxc6 (hono); GHSA-jpvv-r467-5p4w (@hono/node-server, backslash as a path separator). No API change; a request whose path holds a raw backslash is now answered 400.
