@@ -28,8 +28,8 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # dotlabshq/foldbase main (foldbase 0.5.2); bump by hand when the service needs a newer foldbase.
-  FOLDBASE_REF: 53afff377f2cd16ddfc6ffdb930fb7fb7103ed46
+  # dotlabshq/foldbase main (foldbase 0.6.0); bump by hand when the service needs a newer foldbase.
+  FOLDBASE_REF: 58c17c7778015cfe6d74d8945911c878641b143f
 
 jobs:
   check:
