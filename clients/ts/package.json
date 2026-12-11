@@ -2,6 +2,11 @@
   "name": "@baseworks/billing",
   "version": "1.6.0",
   "description": "Billing capability: typed HTTP client, event catalog, projections, and CLI plugin for billing-service (usage-based billing: metrics, plans, subscriptions, usage). Contract-first, versioned with the service.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/dotlabshq/billing-service.git",
+    "directory": "clients/ts"
+  },
   "type": "module",
   "publishConfig": {
     "access": "public"

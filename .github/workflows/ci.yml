@@ -1,0 +1,123 @@
+# Typecheck, test and build the service and its client; build the image and scan it.
+#
+# This repo is a member of the private baseworks-ts monorepo, where @baseworks/*
+# siblings are `workspace:*` dependencies and the lockfile is the root's. Here
+# neither exists, so .github/scripts/standalone-deps.mjs rewrites the workspace
+# specs to their published npm versions (one version per @baseworks package,
+# as in the workspace) and the client in clients/ts is installed from this
+# commit. There is no lockfile: every run resolves the newest matching releases.
+#
+# The service tests boot the foldbase Go binary through the foldbase conformance
+# harness, which they import from ../foldbase. The public dotlabshq/foldbase repo
+# is checked out beside this one, at a pinned commit, and the binary is built
+# from it, so the layout matches the monorepo's projects/.
+name: ci
+
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: '17 5 * * 1' # Mondays: new CVEs in the image show up without a push
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # dotlabshq/foldbase main (foldbase 0.5.2); bump by hand when the service needs a newer foldbase.
+  FOLDBASE_REF: 53afff377f2cd16ddfc6ffdb930fb7fb7103ed46
+
+jobs:
+  check:
+    name: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: projects/billing-service
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: projects/billing-service
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: dotlabshq/foldbase
+          ref: ${{ env.FOLDBASE_REF }}
+          path: projects/foldbase
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: projects/foldbase/go/go.mod
+          cache-dependency-path: projects/foldbase/go/go.sum
+      - name: build foldbase
+        working-directory: projects/foldbase/go
+        env:
+          GOWORK: 'off'
+        run: go build -o bin/foldbase .
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: projects/billing-service/.nvmrc
+      # npm 10 (Node 22's) crashes on the overrides standalone-deps.mjs writes
+      # ("Cannot read properties of null (reading 'edgesOut')"); npm 11 does not.
+      - run: npm install -g npm@11.21.3 --no-audit --no-fund
+
+      - name: client — install (published @baseworks deps)
+        working-directory: projects/billing-service/clients/ts
+        run: |
+          node ../../.github/scripts/standalone-deps.mjs package.json
+          npm install --no-audit --no-fund
+      - name: service — install (published @baseworks deps, client from this commit)
+        run: |
+          node .github/scripts/standalone-deps.mjs package.json --local @baseworks/billing=./clients/ts
+          npm install --no-audit --no-fund
+      - name: installed @baseworks versions
+        run: npm ls --all 2>/dev/null | grep -o '@baseworks/[a-z-]*@[0-9][^ ]*' | sort | uniq -c
+
+      - name: client — typecheck
+        working-directory: projects/billing-service/clients/ts
+        run: npm run typecheck
+      - name: client — test
+        working-directory: projects/billing-service/clients/ts
+        run: npm test
+      - name: client — build
+        working-directory: projects/billing-service/clients/ts
+        run: npm run build
+
+      - name: service — typecheck
+        run: npm run typecheck
+      # src/__tests__/e2e boots auth, iam, org and the sibling services from the
+      # monorepo (iam-service is private), so it runs only in the monorepo.
+      - name: service — test
+        run: npx vitest run --exclude 'src/__tests__/e2e/**'
+      - name: service — build
+        run: npm run build
+
+  image:
+    name: image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: build (not pushed)
+        run: docker build --platform linux/amd64 -t billing-service:ci .
+      - name: no npm, corepack or yarn; not root
+        run: |
+          test "$(docker image inspect billing-service:ci --format '{{.Config.User}}')" = svc
+          docker run --rm --entrypoint sh billing-service:ci -c '! command -v npm && ! command -v npx && ! command -v corepack && ! command -v yarn'
+      - name: trivy (HIGH, CRITICAL with a fix available)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: billing-service:ci
+          version: v0.70.0
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
+          format: table

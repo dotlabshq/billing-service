@@ -6,7 +6,8 @@
 #
 # The service runs from TS source (tsx): the workspace client packages (@baseworks/*) are
 # built with tsup, the service code is not — the same path as dev, one build step.
-FROM node:22-alpine AS build
+# node:22.24.0-alpine (node:22-alpine on 2026-12-11); Dependabot (docker) keeps the digest current.
+FROM node:22.24.0-alpine@sha256:2dcba0c1231f6aeb65339ab6c76a46f4c1e5f697de5a48243abdcbf50edbc498 AS build
 RUN corepack enable
 WORKDIR /repo
 ENV PNPM_CONFIG_DANGEROUSLY_ALLOW_ALL_BUILDS=true
@@ -53,8 +54,15 @@ RUN pnpm install --no-frozen-lockfile
 # Libraries and client packages are both consumed from dist.
 RUN pnpm -r --filter './packages/*' --filter './projects/*/clients/ts' build
 
-FROM node:22-alpine AS runner
-RUN corepack enable && adduser -S -u 1001 svc
+# node:22.24.0-alpine (node:22-alpine on 2026-12-11)
+FROM node:22.24.0-alpine@sha256:2dcba0c1231f6aeb65339ab6c76a46f4c1e5f697de5a48243abdcbf50edbc498 AS runner
+LABEL org.opencontainers.image.source="https://github.com/dotlabshq/billing-service" \
+      org.opencontainers.image.description="billing-service: the baseworks usage-based billing capability"
+# No package managers at runtime: the service starts with tsx straight from
+# node_modules/.bin, so npm, npx, corepack and yarn from the base image go.
+RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack /opt/yarn-* \
+ && rm -f /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack /usr/local/bin/yarn /usr/local/bin/yarnpkg \
+ && adduser -S -u 1001 svc
 WORKDIR /repo
 ENV NODE_ENV=production
 COPY --from=build /repo /repo

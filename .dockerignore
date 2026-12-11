@@ -1,0 +1,9 @@
+# Read by the standalone Dockerfile (context: this repo). Dockerfile.workspace
+# has its own Dockerfile.workspace.dockerignore (context: the monorepo root).
+**/node_modules
+**/dist
+**/.env*
+!**/.env.example
+.git
+**/*.db
+**/*.db-*

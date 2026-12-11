@@ -1,3 +1,11 @@
+# Version updates: minor and patch only. A major (a new Node line, a new hono or
+# zod major, a new major of an action) is a change made by hand, with its
+# CHANGELOG entry. The ignore rules name an update type (semver-major), not a
+# dependency or a version, so they are meant for version updates only; Dependabot
+# security updates (enabled in the repository's settings) stay on. GitHub's docs
+# say outright that `update-types` does not touch security updates only for
+# `allow`; whether a security fix that needs a major still gets a PR under this
+# rule is not stated, so check the first such alert.
 version: 2
 updates:
   - package-ecosystem: npm
@@ -10,11 +18,20 @@ updates:
     groups:
       minor-and-patch:
         update-types: [minor, patch]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: docker
     directory: /
     schedule:
       interval: weekly
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]

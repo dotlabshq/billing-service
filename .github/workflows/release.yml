@@ -1,0 +1,77 @@
+# Publish @baseworks/billing (clients/ts) to npm when a tag client-vX.Y.Z is pushed.
+#
+# npm trusted publishing: no npm token is stored anywhere. npm trusts this
+# workflow file in this repo (and the `npm` environment) through GitHub's OIDC
+# token, and `--provenance` attaches a signed statement of which commit and
+# workflow built the package. The trusted publisher is set once on npmjs.com
+# (package settings → Trusted publishing): repo dotlabshq/billing-service,
+# workflow release.yml, environment npm.
+#
+# The `workspace:` deps are rewritten to their published versions the way
+# `pnpm publish` writes them (workspace:* → the exact version), so publish the
+# @baseworks packages this client needs first.
+name: release
+
+on:
+  push:
+    tags: ['client-v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: publish @baseworks/billing
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write # the OIDC token npm trusted publishing and provenance need
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          registry-url: https://registry.npmjs.org
+      # Trusted publishing needs npm 11.5.1 or later; Node 22 ships npm 10.
+      - run: npm install -g npm@11.21.3
+
+      - name: the tag is the client's version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="$(node -p "require('./clients/ts/package.json').version")"
+          if [ "$TAG" != "client-v$version" ]; then
+            echo "::error::tag $TAG does not match clients/ts/package.json version $version (want client-v$version)"
+            exit 1
+          fi
+
+      - name: install (published @baseworks deps)
+        run: |
+          (cd clients/ts && node ../../.github/scripts/standalone-deps.mjs package.json && npm install --no-audit --no-fund)
+          # The client's mcp test reads the service's permission names from src/lib/org.ts.
+          node .github/scripts/standalone-deps.mjs package.json --local @baseworks/billing=./clients/ts
+          npm install --no-audit --no-fund
+      - name: typecheck, test, build
+        working-directory: clients/ts
+        run: |
+          npm run typecheck
+          npm test
+          npm run build
+
+      - name: the manifest that gets published
+        working-directory: clients/ts
+        run: |
+          git checkout -- package.json
+          node ../../.github/scripts/standalone-deps.mjs package.json --no-overrides
+          cat package.json
+      - name: publish
+        working-directory: clients/ts
+        run: npm publish --provenance --access public

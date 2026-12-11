@@ -1,33 +1,61 @@
-# Standalone image for flect deploy. tsup bundles the @baseworks/* workspace deps
-# into dist (see tsup.config.ts noExternal), so the runtime is just node + dist.
-# Built in the publish flow: the package.json workspace:* deps resolve to their
-# published versions (changeset) before `npm install` here — same as the other
-# capability services (org-service etc.). Local dev uses the shared plane image.
-FROM node:22-alpine AS builder
+# Standalone image, built from a checkout of this repo alone (CI, flect deploy):
+#   docker build --platform linux/amd64 -t billing-service:<tag> .
+#
+# The package.json files name their @baseworks/* siblings as `workspace:*` (the
+# private monorepo). The builder rewrites them to their published npm versions
+# (.github/scripts/standalone-deps.mjs) and builds the client in clients/ts
+# first, so the service bundles the client of this same commit. tsup bundles
+# the @baseworks/* deps into dist (see tsup.config.ts noExternal), so the runtime
+# is just node + dist. Local dev uses the shared plane image (Dockerfile.workspace).
+
+# node:22.24.0-alpine (node:22-alpine on 2026-12-11); Dependabot (docker) keeps the digest current.
+FROM node:22.24.0-alpine@sha256:2dcba0c1231f6aeb65339ab6c76a46f4c1e5f697de5a48243abdcbf50edbc498 AS builder
 WORKDIR /app
+# npm 10 (Node 22's) crashes on the overrides standalone-deps.mjs writes
+# ("Cannot read properties of null (reading 'edgesOut')"); npm 11 does not.
+RUN npm install -g npm@11.21.3 --no-audit --no-fund
+
+COPY .github/scripts/standalone-deps.mjs ./.github/scripts/
+COPY clients/ts ./clients/ts
+RUN cd clients/ts \
+ && node ../../.github/scripts/standalone-deps.mjs package.json \
+ && npm install --no-audit --no-fund \
+ && npm run build
 
 COPY package.json ./
-RUN npm install
+RUN node .github/scripts/standalone-deps.mjs package.json --local @baseworks/billing=./clients/ts \
+ && npm install --no-audit --no-fund
 
-COPY tsconfig.json ./
-COPY tsup.config.ts ./
+COPY tsconfig.json tsup.config.ts ./
 COPY src ./src
 RUN npm run build
 
+# Native/CJS externals kept out of the bundle (ioredis for a redis:// kv).
+# Installed here so the runtime needs no npm.
+RUN mkdir /runtime \
+ && cd /runtime \
+ && echo '{"type":"module","private":true}' > package.json \
+ && npm install --no-audit --no-fund --omit=dev @libsql/client@^0.14.0 ioredis@^5.0.0
 
-FROM node:22-alpine
+
+# node:22.24.0-alpine (node:22-alpine on 2026-12-11)
+FROM node:22.24.0-alpine@sha256:2dcba0c1231f6aeb65339ab6c76a46f4c1e5f697de5a48243abdcbf50edbc498
+LABEL org.opencontainers.image.source="https://github.com/dotlabshq/billing-service" \
+      org.opencontainers.image.description="billing-service: the baseworks usage-based billing capability"
+
+# No package managers at runtime: npm, npx, corepack and yarn come with the base image.
+RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack /opt/yarn-* \
+ && rm -f /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack /usr/local/bin/yarn /usr/local/bin/yarnpkg \
+ && adduser -S -u 1001 svc
+
 WORKDIR /app
-
-# native/CJS externals kept out of the bundle (installed only if imported)
-RUN npm install --prefix /app @libsql/client@^0.14.0 ioredis@^5.0.0 --omit=dev
-
-RUN echo '{"type":"module"}' > package.json
-
+COPY --from=builder /runtime/package.json /runtime/package-lock.json ./
+COPY --from=builder /runtime/node_modules ./node_modules
 COPY --from=builder /app/dist ./dist
 
 ENV NODE_ENV=production
 ENV PORT=3000
-
 EXPOSE 3000
+USER svc
 
 CMD ["node", "dist/index.js"]

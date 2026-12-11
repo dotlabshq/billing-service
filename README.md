@@ -451,3 +451,22 @@ From the workspace root: `just start billing` (see the workspace
 justfile — `just build-docker <tag>` → `ghcr.io/dotlabshq/billing-service:<tag>` — but the
 local cluster manifests in `deploy/local` do not carry this service yet; only
 auth, org and iam are published there.
+
+## CI, images and releases (this repo on its own)
+
+GitHub runs `.github/workflows/ci.yml` on every push and PR, without the monorepo:
+`.github/scripts/standalone-deps.mjs` rewrites the `workspace:` deps of the checkout to
+their published npm versions (one version per `@baseworks` package), the service uses
+the client of the same commit, and the tests run against foldbase built from
+`dotlabshq/foldbase` at the commit in `FOLDBASE_REF`. The e2e needs the private sibling
+services and runs only in the monorepo. The `image` job builds `Dockerfile` (which builds
+from this repo alone, as the non-root user `svc`, with no npm, npx, corepack or yarn at
+runtime) and fails on a HIGH or CRITICAL vulnerability that has a fix. Since 1.7.0 the
+service needs `@baseworks/auth` 3.0 and `@baseworks/foldbase` 0.3, so the standalone install
+and image build fail until those are published to npm. `Dockerfile.workspace` builds from
+the monorepo root with the same hardening.
+
+`@baseworks/billing` is published by `.github/workflows/release.yml` on a tag
+`client-v<version of clients/ts/package.json>`, with npm trusted publishing and
+provenance (no npm token). Dependabot proposes minor and patch updates only. Report
+vulnerabilities as `SECURITY.md` says.
