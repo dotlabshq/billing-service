@@ -68,3 +68,12 @@ ENV NODE_ENV=production
 COPY --from=build /repo /repo
 USER svc
 CMD ["./projects/billing-service/node_modules/.bin/tsx", "projects/billing-service/src/index.ts"]
+
+# The other services of the realm, by name (workspace ADR 0014; Flect RFC-0023): in a
+# compose file and in a Flect scope the service name is the host name. Set one to
+# another address to change it.
+ENV AUTH_SERVICE_URL=http://auth:3000 \
+    ORG_SERVICE_URL=http://org:3000 \
+    CUSTOMERS_SERVICE_URL=http://customers:3000 \
+    INVOICE_SERVICE_URL=http://invoice:3000 \
+    FOLDBASE_SERVICE_URL=http://foldbase:3001
