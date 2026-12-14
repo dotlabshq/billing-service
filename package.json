@@ -21,12 +21,12 @@
     "@baseworks/invoice": "workspace:^2.0.0",
     "@baseworks/org": "workspace:*",
     "@baseworks/sdk": "workspace:*",
-    "ioredis": "5.10.1"
+    "ioredis": "5.11.1"
   },
   "devDependencies": {
     "@baseworks/tsconfig": "workspace:*",
     "@hono/node-server": "^1.19.19",
-    "@hono/zod-validator": "^0.4.3",
+    "@hono/zod-validator": "^0.9.1",
     "@types/node": "^22.20.0",
     "hono": "^4.13.24",
     "tsup": "^8.5.1",
