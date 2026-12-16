@@ -2,6 +2,14 @@
 
 billing-service and `@baseworks/billing` are versioned together (one number, both packages).
 
+## 1.8.1
+
+- **The image says its own version.** `/.well-known/service` answered `"version": "0.0.0"`, because the image did not
+  hold the service's `package.json`; it does now.
+- **`/openapi.yaml` is served from the image.** It answered 404 for the same reason.
+- CI and the image release start the image and check both before it is pushed.
+- Dependency updates since 1.8.0: `@hono/zod-validator` 0.9.1, `ioredis` 5.11.1.
+
 ## 1.8.0
 
 Workspace ADR 0014 and Flect RFC-0023: inside a realm a service is reached by its name. A minor: a

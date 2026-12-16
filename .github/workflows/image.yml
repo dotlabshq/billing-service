@@ -74,6 +74,11 @@ jobs:
           test "$(docker image inspect "$IMAGE:$VERSION" --format '{{.Config.User}}')" = svc
           docker run --rm --entrypoint sh "$IMAGE:$VERSION" -c '! command -v npm && ! command -v npx'
 
+      - name: it says its own version and serves its contract
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+        run: sh .github/scripts/check-image.sh "$IMAGE:$VERSION"
+
       - name: push
         env:
           VERSION: ${{ steps.v.outputs.version }}

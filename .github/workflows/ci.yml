@@ -111,6 +111,8 @@ jobs:
         run: |
           test "$(docker image inspect billing-service:ci --format '{{.Config.User}}')" = svc
           docker run --rm --entrypoint sh billing-service:ci -c '! command -v npm && ! command -v npx && ! command -v corepack && ! command -v yarn'
+      - name: it says its own version and serves its contract
+        run: sh .github/scripts/check-image.sh billing-service:ci
       - name: trivy (HIGH, CRITICAL with a fix available)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:

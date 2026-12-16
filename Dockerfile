@@ -52,6 +52,9 @@ WORKDIR /app
 COPY --from=builder /runtime/package.json /runtime/package-lock.json ./
 COPY --from=builder /runtime/node_modules ./node_modules
 COPY --from=builder /app/dist ./dist
+# The service's own files, beside dist: /.well-known/service reads its version from
+# package.json (this one replaces the runtime's), /openapi.yaml is served from openapi.yaml.
+COPY openapi.yaml package.json ./
 
 ENV NODE_ENV=production
 ENV PORT=3000
