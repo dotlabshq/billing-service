@@ -2,6 +2,10 @@
 
 billing-service and `@baseworks/billing` are versioned together (one number, both packages).
 
+## 1.9.1
+
+- The image upgrades busybox (CVE-2026-124747 in the base image's 1.38.0-r9). No change to the service.
+
 ## 1.9.0
 
 Yearly plans. A minor: monthly plans and subscriptions are unchanged. Client `@baseworks/billing` 1.7.0.

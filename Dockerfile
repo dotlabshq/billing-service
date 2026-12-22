@@ -44,7 +44,10 @@ LABEL org.opencontainers.image.source="https://github.com/dotlabshq/billing-serv
       org.opencontainers.image.description="billing-service: the baseworks usage-based billing capability"
 
 # No package managers at runtime: npm, npx, corepack and yarn come with the base image.
-RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack /opt/yarn-* \
+# The base image's busybox lags Alpine's fixes (CVE-2026-124747 in 1.38.0-r9): upgraded here
+# until Dependabot's digest carries it.
+RUN apk upgrade --no-cache busybox busybox-binsh \
+ && rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack /opt/yarn-* \
  && rm -f /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack /usr/local/bin/yarn /usr/local/bin/yarnpkg \
  && adduser -S -u 1001 svc
 

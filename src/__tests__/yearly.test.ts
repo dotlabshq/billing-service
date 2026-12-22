@@ -105,7 +105,7 @@ describe('a yearly plan', () => {
     const s = await subscribe((await plan('annual', { bill_base: 'advance' })).id)
     expect(invoicesRaised).toHaveLength(1)
     expect(total(0)).toBe(2000)
-    expect(invoicesRaised[0]!.lines[0]!.description).toBe(`annual base fee in advance, 2027-01-20 to 2028-01-20`)
+    expect((invoicesRaised[0]!.lines as Array<{ description: string }>)[0]!.description).toBe(`annual base fee in advance, 2027-01-20 to 2028-01-20`)
     expect(s.current_period_end).toBe(ms('2028-01-20T12:00:00Z'))
   })
 
