@@ -79,7 +79,12 @@ jobs:
           VERSION: ${{ steps.v.outputs.version }}
         run: sh .github/scripts/check-image.sh "$IMAGE:$VERSION"
 
+      # `docker push` mounts layers ghcr already holds for other packages; on 2026-12-22 that answered "unknown blob"
+      # three times running. skopeo uploads every blob itself (with the login above), and falls back to nothing else.
       - name: push
         env:
           VERSION: ${{ steps.v.outputs.version }}
-        run: docker push "$IMAGE:$VERSION"
+        run: |
+          skopeo --version
+          skopeo copy --retry-times 3 --authfile "$HOME/.docker/config.json" "docker-daemon:$IMAGE:$VERSION" "docker://$IMAGE:$VERSION"
+          skopeo inspect --authfile "$HOME/.docker/config.json" --format '{{.Digest}}' "docker://$IMAGE:$VERSION"
