@@ -23,7 +23,7 @@ export interface CreateMetricInput { code: string; name: string; aggregation: Ag
 export interface UpdateMetricInput { name?: string | undefined; aggregation?: Aggregation | undefined; unit?: string | undefined }
 /** A charge as the routes hand it over: a price in whole cents per unit, OR an exact price per N units. */
 export interface ChargeIn { metric_code: string; unit_amount_cents?: number | undefined; unit_price?: UnitPrice | undefined; draws_on_included?: boolean | undefined; product_id?: string | undefined }
-export interface CreatePlanInput { code: string; name: string; currency: string; interval?: 'monthly' | undefined; base_amount_cents?: number | undefined; charges?: ChargeIn[] | undefined; limits?: Limits | undefined; included_usage_cents?: number | undefined; bill_base?: BillBase | undefined; product_id?: string | undefined }
+export interface CreatePlanInput { code: string; name: string; currency: string; interval?: 'monthly' | 'yearly' | undefined; base_amount_cents?: number | undefined; charges?: ChargeIn[] | undefined; limits?: Limits | undefined; included_usage_cents?: number | undefined; bill_base?: BillBase | undefined; product_id?: string | undefined }
 export interface UpdatePlanInput { name?: string | undefined; base_amount_cents?: number | undefined; charges?: ChargeIn[] | undefined; limits?: Limits | undefined; included_usage_cents?: number | undefined; bill_base?: BillBase | undefined; product_id?: string | null | undefined }
 export interface CreateSubscriptionData {
   customer_id: string; customer_name: string; plan_ref: string; collection?: Collection | undefined
@@ -443,6 +443,7 @@ export function createStore(fb: FoldBase, policy: CancelPolicy = DEFAULT_POLICY)
     cancel_at_period_end: !!r.cancel_at_period_end, ended_reason: r.ended_reason || null,
     limits: { ...plan_limits, ...parseLimits(r.limits_override) }, limits_override: parseLimits(r.limits_override),
     billing_anchor_day: r.billing_anchor_day ?? null,
+    interval: r.interval ?? 'monthly',
     pending_plan_id: r.pending_plan_id || null, pending_plan_code: r.pending_plan_code || null, pending_plan_at: r.pending_plan_id ? r.pending_plan_at : null,
     current_period_start: r.current_period_start, current_period_end: r.current_period_end,
     started_at: r.started_at, created_at: r.created_at, updated_at: r.updated_at,
@@ -500,8 +501,10 @@ export function createStore(fb: FoldBase, policy: CancelPolicy = DEFAULT_POLICY)
   // ── periods ───────────────────────────────────────────────────────────────
   const collectionOf = (r: SubscriptionRow): Collection => r.collection ?? 'invoice'
   const anchorOf = (r: SubscriptionRow): number | null => r.billing_anchor_day || null
+  const yearly = (r: SubscriptionRow): boolean => r.interval === 'yearly'
   /** The end of the period that starts at `start`, on this subscription's own cycle. */
   const periodEndFrom = (r: SubscriptionRow, start: number): number => {
+    if (yearly(r)) return per.addYear(start, new Date(r.started_at).getUTCDate())
     const a = anchorOf(r)
     return a ? per.nextBoundary(a, start) : per.addMonth(start, new Date(r.started_at).getUTCDate())
   }
@@ -552,9 +555,21 @@ export function createStore(fb: FoldBase, policy: CancelPolicy = DEFAULT_POLICY)
     const status = collection === 'provider' && !isFree(plan) ? 'incomplete' : 'active'
 
     const now = Date.now()
-    let period = { start: now, end: per.addMonth(now), started_at: now }
+    const isYearly = plan.interval === 'yearly'
+    let period = { start: now, end: isYearly ? per.addYear(now) : per.addMonth(now), started_at: now }
     let anchor: number | null = null
-    if (input.billing_anchor_day !== undefined || input.start_date !== undefined) {
+    if (isYearly && input.billing_anchor_day !== undefined) {
+      throw new StoreError(400, 'bad_anchor', `Plan '${plan.code}' is yearly: its periods run from the day the subscription starts, so there is no billing_anchor_day (give start_date for a past start)`)
+    }
+    if (isYearly && input.start_date !== undefined) {
+      if (collection === 'provider') throw new StoreError(400, 'anchor_not_applicable', 'A payment provider sets the periods of what it collects: no anchor or start date')
+      const date = per.parseDate(input.start_date)
+      if (!date) throw new StoreError(400, 'bad_start_date', `start_date is a date, YYYY-MM-DD (got '${input.start_date}')`)
+      const started_at = per.startOfDate(date)
+      if (started_at > now) throw new StoreError(400, 'start_date_in_future', `start_date ${input.start_date} is in the future`)
+      // The yearly period that contains now: nothing before it is created or invoiced.
+      period = { ...per.yearContaining(started_at, now), started_at }
+    } else if (input.billing_anchor_day !== undefined || input.start_date !== undefined) {
       if (input.billing_anchor_day !== undefined && input.start_date !== undefined) {
         throw new StoreError(400, 'bad_anchor', 'Give billing_anchor_day or start_date, not both')
       }
@@ -596,7 +611,7 @@ export function createStore(fb: FoldBase, policy: CancelPolicy = DEFAULT_POLICY)
       plan_id: plan.id, plan_code: plan.code, currency: plan.currency,
       current_period_start: period.start, current_period_end: period.end, started_at: period.started_at,
       short_id: generateShortId(), status, collection,
-      ...(anchor ? { billing_anchor_day: anchor } : {}), at: now,
+      ...(anchor ? { billing_anchor_day: anchor } : {}), ...(isYearly ? { interval: 'yearly' as const } : {}), at: now,
     }, audit)
 
     let warning: string | undefined
@@ -1118,6 +1133,11 @@ export function createStore(fb: FoldBase, policy: CancelPolicy = DEFAULT_POLICY)
     const plan = await getPlan(org_id, plan_ref)
     if (!plan) throw new StoreError(404, 'plan_not_found', `Plan not found: ${plan_ref}`)
     if (plan.archived && plan.id !== row.plan_id) throw new StoreError(409, 'plan_archived', `Plan '${plan.code}' is archived: a subscription cannot be moved onto it`)
+    // A period's length is the subscription's own: moving between a monthly and a yearly plan would need a rule for the
+    // money of the period already paid, which there is not yet (1.9.0).
+    if ((plan.interval ?? 'monthly') !== (row.interval ?? 'monthly')) {
+      throw new StoreError(409, 'interval_mismatch', `Plan '${plan.code}' is ${plan.interval ?? 'monthly'} and this subscription is ${row.interval ?? 'monthly'}: end it and start a new one on that plan`)
+    }
     const { subscriptions, version } = scoped(org_id)
     const emit = async (type: string, payload: Record<string, unknown>) => {
       await subscriptions.emit(row.id, await version(row.id), type as never, { ...payload, at: Date.now() } as never, audit).catch((e: unknown) => {
@@ -1417,7 +1437,8 @@ export function createStore(fb: FoldBase, policy: CancelPolicy = DEFAULT_POLICY)
     // reaches them.
     let earliest = first
     for (let n = 1; n <= HISTORY_MONTHS; n++) {
-      const s = anchor ? per.boundaryBeforeDate(anchor, earliest) : per.monthsBefore(first, n)
+      const s = yearly(sub) ? per.yearsBefore(first, n, new Date(sub.started_at).getUTCDate())
+        : anchor ? per.boundaryBeforeDate(anchor, earliest) : per.monthsBefore(first, n)
       periods.set(s, earliest)
       earliest = s
     }

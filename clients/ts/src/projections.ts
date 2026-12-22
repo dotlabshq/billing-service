@@ -68,6 +68,7 @@ export const readSubscriptions = defineProjection('subscriptions', SubscriptionE
     current_period_end: e.current_period_end,
     started_at: e.started_at,
     billing_anchor_day: e.billing_anchor_day!,
+    interval: e.interval!,
     short_id: e.short_id,
     created_at: e.at,
   })),

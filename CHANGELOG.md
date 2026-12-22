@@ -2,6 +2,23 @@
 
 billing-service and `@baseworks/billing` are versioned together (one number, both packages).
 
+## 1.9.0
+
+Yearly plans. A minor: monthly plans and subscriptions are unchanged. Client `@baseworks/billing` 1.7.0.
+
+- **`interval: "yearly"`** on `POST /plans` (and `billing_create_plan`); `GET /plans` answers it. A plan's interval is
+  fixed once it exists. The base fee is the price of a period: of a year on a yearly plan.
+- **A yearly period is a calendar year** from the day the subscription starts, at the same time of day (`addYear`). A
+  start on 29 February runs to 28 February in a common year and comes back to the 29th in a leap year.
+- **A subscription carries its interval** (`interval` on the subscription; NULL on rows from before, read as monthly),
+  taken from its plan when it is made. Renewal at the close, a fee in advance, cancel at the period's end and the
+  withdrawal's refund work on the year; a provider's yearly period is stored as reported.
+- A yearly subscription takes `start_date` (the year that contains now is the first period, as for months), not
+  `billing_anchor_day`, which is a day of the month: `400 bad_anchor`.
+- Moving between a monthly and a yearly plan is refused, `409 interval_mismatch`: end the subscription and start one
+  on the other plan. Between two plans of the same interval nothing changes.
+- Usage charges on a yearly plan are rated over the year and billed at its close.
+
 ## 1.8.1
 
 - **The image says its own version.** `/.well-known/service` answered `"version": "0.0.0"`, because the image did not

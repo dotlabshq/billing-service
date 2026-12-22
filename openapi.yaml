@@ -240,7 +240,10 @@ paths:
                 code: { type: string, pattern: "^[a-z0-9][a-z0-9_-]{1,39}$", description: "Also not shaped like a short id (`bad_code`)" }
                 name: { type: string }
                 currency: { type: string, minLength: 3, maxLength: 3 }
-                interval: { type: string, enum: [monthly] }
+                interval:
+                  type: string
+                  enum: [monthly, yearly]
+                  description: "How long a period is; default monthly. Yearly (1.9.0): a calendar year from the day a subscription starts; 29 February runs to 28 February in a common year and comes back in a leap year."
                 base_amount_cents: { type: integer, minimum: 0 }
                 charges:
                   type: array
@@ -818,7 +821,7 @@ components:
         code: { type: string }
         name: { type: string }
         currency: { type: string }
-        interval: { type: string }
+        interval: { type: string, enum: [monthly, yearly] }
         base_amount_cents: { type: integer }
         charges:
           type: array
@@ -879,6 +882,7 @@ components:
           allOf: [{ $ref: "#/components/schemas/Limits" }]
           description: What was set for this customer alone; `{}` when nothing was.
         billing_anchor_day: { type: [integer, "null"] }
+        interval: { type: string, enum: [monthly, yearly], description: "The plan's interval when the subscription was made (1.9.0)" }
         pending_plan_id: { type: [string, "null"], description: "A downgrade waiting for the period to end" }
         pending_plan_code: { type: [string, "null"] }
         pending_plan_at: { type: [integer, "null"] }

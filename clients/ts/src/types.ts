@@ -226,6 +226,8 @@ export interface SubscriptionRow {
   limits_override: string | null
   /** NULL when the subscription is not anchored. */
   billing_anchor_day: number | null
+  /** NULL for monthly (every subscription before 1.9.0); `yearly` when its plan is yearly. */
+  interval: Interval | null
   /** The reason given with a cancel at period end. */
   cancel_reason: string | null
   /** The changes of "cancel at period end" counted in the period starting at `toggle_period`. */
@@ -268,6 +270,8 @@ export interface SubscriptionDto {
   limits_override: Limits
   /** The day of the month its periods start on (1-31, UTC), when created with one; a shorter month clamps to its last day. */
   billing_anchor_day: number | null
+  /** How long a period is: the plan's interval when the subscription was made (`monthly`, `yearly`). */
+  interval: Interval
   /** A downgrade waiting for the current period to end: the plan it moves to then, and when. Null when none. */
   pending_plan_id: string | null
   pending_plan_code: string | null

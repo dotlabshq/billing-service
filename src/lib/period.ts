@@ -5,6 +5,8 @@
  *     next, a month later. A day the month lacks clamps to its last day and the anchor does not drift: 31 → Feb 28 → Mar 31.
  *   - **not anchored** (every subscription made before 1.4.0, and new ones that name neither an anchor nor a start date):
  *     periods are a month apart at the same time of day, on the day the subscription started (`addMonth`).
+ *   - **yearly** (1.9.0, a yearly plan): periods are a calendar year apart, from the day the subscription started
+ *     (`addYear`); never anchored to a day of the month.
  */
 
 const DAY = 86_400_000
@@ -34,6 +36,35 @@ export function addMonth(ms: number, anchorDay: number = new Date(ms).getUTCDate
   return Date.UTC(to.year, to.month, clampDay(to.year, to.month, onCycle ? anchorDay : day),
     d.getUTCHours(), d.getUTCMinutes(), d.getUTCSeconds(), d.getUTCMilliseconds())
 }
+/**
+ * A calendar year after `ms`, same month, same time of day (1.9.0, yearly plans). The cycle's own day (`anchorDay`, the
+ * day the subscription started) comes back after a clamp: a start on 29 February runs to 28 February in a common year
+ * and to 29 February again in a leap year.
+ */
+export function addYear(ms: number, anchorDay: number = new Date(ms).getUTCDate()): number {
+  const d = new Date(ms)
+  const [year, month] = [d.getUTCFullYear() + 1, d.getUTCMonth()]
+  return Date.UTC(year, month, clampDay(year, month, anchorDay),
+    d.getUTCHours(), d.getUTCMinutes(), d.getUTCSeconds(), d.getUTCMilliseconds())
+}
+/** `years` calendar years before `ms`, on its month and day (29 February clamps to the 28th), same time of day. */
+export function yearsBefore(ms: number, years: number, anchorDay: number = new Date(ms).getUTCDate()): number {
+  const d = new Date(ms)
+  const [year, month] = [d.getUTCFullYear() - years, d.getUTCMonth()]
+  return Date.UTC(year, month, clampDay(year, month, anchorDay),
+    d.getUTCHours(), d.getUTCMinutes(), d.getUTCSeconds(), d.getUTCMilliseconds())
+}
+/**
+ * The yearly period that contains `now` for a cycle that started at `started` (midnight of a date): from the last
+ * anniversary at or before `now` to the next one.
+ */
+export function yearContaining(started: number, now: number): { start: number; end: number } {
+  const anchor = new Date(started).getUTCDate()
+  let start = started
+  for (let next = addYear(start, anchor); next <= now; next = addYear(start, anchor)) start = next
+  return { start, end: addYear(start, anchor) }
+}
+
 /** `months` calendar months before `ms`, on the day `ms` is on (clamped to a shorter month's end), same time of day. */
 export function monthsBefore(ms: number, months: number): number {
   const d = new Date(ms)

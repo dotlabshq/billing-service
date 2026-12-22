@@ -28,7 +28,7 @@ const SubLimits = z.object({ limits_override: Limits.nullable() })
 
 const CreateMetric = z.object({ code: z.string().min(1), name: z.string().min(1), aggregation: Agg, unit: z.string().optional() })
 const UpdateMetric = z.object({ name: z.string().min(1).optional(), aggregation: Agg.optional(), unit: z.string().optional() }).refine((d) => Object.keys(d).length > 0, { message: 'Provide a field' })
-const CreatePlan = z.object({ code: z.string().min(1), name: z.string().min(1), currency: z.string().length(3), interval: z.enum(['monthly']).optional(), base_amount_cents: z.number().int().min(0).optional(), charges: z.array(ChargeSchema).optional(), limits: Limits.optional(), included_usage_cents: z.number().int().min(0).optional(), bill_base: BillBase.optional(), product_id: ProductId.optional() })
+const CreatePlan = z.object({ code: z.string().min(1), name: z.string().min(1), currency: z.string().length(3), interval: z.enum(['monthly', 'yearly']).optional(), base_amount_cents: z.number().int().min(0).optional(), charges: z.array(ChargeSchema).optional(), limits: Limits.optional(), included_usage_cents: z.number().int().min(0).optional(), bill_base: BillBase.optional(), product_id: ProductId.optional() })
 const UpdatePlan = z.object({ name: z.string().min(1).optional(), base_amount_cents: z.number().int().min(0).optional(), charges: z.array(ChargeSchema).optional(), limits: Limits.optional(), included_usage_cents: z.number().int().min(0).optional(), bill_base: BillBase.optional(), product_id: ProductId.nullable().optional() }).refine((d) => Object.keys(d).length > 0, { message: 'Provide a field' })
 const CreateSub = z.object({
   customer_id: z.string().min(1), plan_id: z.string().min(1), collection: z.enum(['invoice', 'provider']).optional(),

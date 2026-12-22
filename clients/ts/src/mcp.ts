@@ -355,13 +355,14 @@ export function billingTools(): McpTool<BillingMcpClients>[] {
         'Creates a plan and returns it. WRITES to the organization\'s price list; the prices are the seller\'s decision, so confirm them with the user. `code` is unique (`code_taken`). ' +
         'A plan is a recurring base fee plus a `charges` entry for each metered metric; every charge must name a metric that exists and is not archived (`unknown_metric`, `metric_archived`). Money is integer cents: 29.00 is 2900. ' +
         'A charge is priced either in whole cents per unit (`unit_amount_cents`) or, when that is not a whole cent, by an exact `unit_price` of `amount_cents` per `per_units` units (1.00 per 21 900 units is { amount_cents: 100, per_units: 21900 }). Usage is rated exactly and only the line total is rounded, half up, to a cent. ' +
-        'The only interval is monthly. A plan with no base fee and no charges is a free plan. ' +
+        'A plan is monthly unless `interval: "yearly"`: then each period is a calendar year from the day its subscription starts, and the base fee is the price of a year. A subscription cannot move between a monthly and a yearly plan (`interval_mismatch`). A plan with no base fee and no charges is a free plan. ' +
         '`included_usage_cents` includes that much usage in the fee; `bill_base: "advance"` invoices the fee as each period opens; `product_id` on the plan and on each charge goes onto the invoice lines.',
       input: z.object({
         code: z.string().min(1).describe('A short unique code, e.g. pro: 2-40 characters, lowercase letters, digits, - and _, starting with a letter or digit, and not shaped like a short id (`bad_code`).'),
         name: z.string().min(1).describe('A display name.'),
         currency: z.string().length(3).describe('ISO 4217 code, e.g. EUR, USD, TRY.'),
-        base_amount_cents: z.number().int().min(0).optional().describe('The recurring base fee in integer cents; default 0 (usage only).'),
+        interval: z.enum(['monthly', 'yearly']).optional().describe('How long a period is; default monthly. Fixed once the plan exists.'),
+        base_amount_cents: z.number().int().min(0).optional().describe('The recurring base fee in integer cents, per period; default 0 (usage only).'),
         charges: z.array(Charge).optional().describe('A per-unit price for each metered metric.'),
         included_usage_cents,
         bill_base,
@@ -369,7 +370,7 @@ export function billingTools(): McpTool<BillingMcpClients>[] {
       }),
       access: 'write',
       permission: 'billing.configure',
-      run: async (ctx: { clients: BillingMcpClients }, a: { code: string; name: string; currency: string; base_amount_cents?: number; charges?: z.infer<typeof Charge>[]; included_usage_cents?: number; bill_base?: 'arrears' | 'advance'; product_id?: string }) => ({
+      run: async (ctx: { clients: BillingMcpClients }, a: { code: string; name: string; currency: string; interval?: 'monthly' | 'yearly'; base_amount_cents?: number; charges?: z.infer<typeof Charge>[]; included_usage_cents?: number; bill_base?: 'arrears' | 'advance'; product_id?: string }) => ({
         plan: await ctx.clients.billing.createPlan(a),
       }),
     }),

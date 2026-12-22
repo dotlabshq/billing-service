@@ -45,7 +45,8 @@ export const MetricEvents = defineAggregate('metric', {
 // A plan = a recurring base fee + usage charges. A charge is standard per-unit
 // pricing on a metric: `unit_amount_cents` per aggregated unit. Charges are carried
 // as a serialized JSON array (foldbase single-model); the service rates them.
-export const Interval = z.enum(['monthly'])
+// `yearly` (billing 1.9.0): a period is a calendar year from the day the subscription started.
+export const Interval = z.enum(['monthly', 'yearly'])
 export type Interval = z.infer<typeof Interval>
 
 /** When a plan's base fee is invoiced: `arrears` (at the close of the period, the default) or `advance` (when it opens). */
@@ -122,6 +123,8 @@ export const SubscriptionEvents = defineAggregate('subscription', {
     collection: Collection,
     // An anchored subscription (1.4.0): its periods run from anchor day to anchor day, in UTC. Absent otherwise.
     billing_anchor_day: z.number().int().optional(),
+    // The plan's interval when it is not monthly (1.9.0): a yearly subscription's periods are years. Absent: monthly.
+    interval: Interval.optional(),
     at: z.number().int(),
   }),
   // Advance to the next period (period-close, F4d).
