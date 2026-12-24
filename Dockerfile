@@ -9,7 +9,7 @@
 # is just node + dist. Local dev uses the shared plane image (Dockerfile.workspace).
 
 # node:22.24.0-alpine (node:22-alpine on 2026-12-11); Dependabot (docker) keeps the digest current.
-FROM node:22.24.0-alpine@sha256:2dcba0c1231f6aeb65339ab6c76a46f4c1e5f697de5a48243abdcbf50edbc498 AS builder
+FROM node:22.24.0-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400 AS builder
 WORKDIR /app
 # npm 10 (Node 22's) crashes on the overrides standalone-deps.mjs writes
 # ("Cannot read properties of null (reading 'edgesOut')"); npm 11 does not.
@@ -39,7 +39,7 @@ RUN mkdir /runtime \
 
 
 # node:22.24.0-alpine (node:22-alpine on 2026-12-11)
-FROM node:22.24.0-alpine@sha256:2dcba0c1231f6aeb65339ab6c76a46f4c1e5f697de5a48243abdcbf50edbc498
+FROM node:22.24.0-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400
 LABEL org.opencontainers.image.source="https://github.com/dotlabshq/billing-service" \
       org.opencontainers.image.description="billing-service: the baseworks usage-based billing capability"
 
