@@ -7,7 +7,7 @@
 # The service runs from TS source (tsx): the workspace client packages (@baseworks/*) are
 # built with tsup, the service code is not — the same path as dev, one build step.
 # node:22.24.0-alpine (node:22-alpine on 2026-12-11); Dependabot (docker) keeps the digest current.
-FROM node:22.24.0-alpine@sha256:2dcba0c1231f6aeb65339ab6c76a46f4c1e5f697de5a48243abdcbf50edbc498 AS build
+FROM node:22.24.0-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400 AS build
 RUN corepack enable
 WORKDIR /repo
 ENV PNPM_CONFIG_DANGEROUSLY_ALLOW_ALL_BUILDS=true
@@ -55,7 +55,7 @@ RUN pnpm install --no-frozen-lockfile
 RUN pnpm -r --filter './packages/*' --filter './projects/*/clients/ts' build
 
 # node:22.24.0-alpine (node:22-alpine on 2026-12-11)
-FROM node:22.24.0-alpine@sha256:2dcba0c1231f6aeb65339ab6c76a46f4c1e5f697de5a48243abdcbf50edbc498 AS runner
+FROM node:22.24.0-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400 AS runner
 LABEL org.opencontainers.image.source="https://github.com/dotlabshq/billing-service" \
       org.opencontainers.image.description="billing-service: the baseworks usage-based billing capability"
 # No package managers at runtime: the service starts with tsx straight from
