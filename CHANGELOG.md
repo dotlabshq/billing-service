@@ -2,6 +2,11 @@
 
 billing-service and `@baseworks/billing` are versioned together (one number, both packages).
 
+## 1.9.2
+
+- The node:22-alpine base image moves to digest `83d923b`.
+- No change to the service.
+
 ## 1.9.1
 
 - The image upgrades busybox (CVE-2026-124747 in the base image's 1.38.0-r9). No change to the service.
